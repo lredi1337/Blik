@@ -1,0 +1,209 @@
+//! Субтитры: поиск файлов рядом с видео, разбор SRT и VTT.
+
+use crate::lang::{self, Label};
+use std::path::{Path, PathBuf};
+
+use crate::ass;
+
+#[derive(Debug, PartialEq)]
+pub struct Cue {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+/// Загруженные субтитры: простые реплики или ASS с оформлением.
+pub enum Lines {
+    Plain(Vec<Cue>),
+    Ass(Box<ass::Doc>),
+}
+
+impl Default for Lines {
+    fn default() -> Self {
+        Lines::Plain(vec![])
+    }
+}
+
+impl Lines {
+    pub fn parse(s: String) -> Lines {
+        if ass::is_ass(&s) { Lines::Ass(Box::new(ass::Doc::parse(s))) } else { Lines::Plain(parse(&s)) }
+    }
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Lines::Plain(v) => v.is_empty(),
+            Lines::Ass(d) => d.events.is_empty(),
+        }
+    }
+    /// Текст на момент t без оформления.
+    pub fn at(&self, t: f64) -> String {
+        match self {
+            Lines::Plain(v) => at(v, t),
+            Lines::Ass(d) => d.plain(t),
+        }
+    }
+}
+
+const EXT: [&str; 4] = ["srt", "vtt", "ass", "ssa"];
+
+pub fn is_subs(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Файлы субтитров рядом с видео: «Фильм.srt», «Фильм.ru.srt»...
+pub fn near(video: &Path) -> Vec<(PathBuf, Label)> {
+    beside(video, is_subs)
+}
+
+/// Файлы того же имени, что и видео; хвост имени подсказывает язык.
+pub fn beside(video: &Path, fits: fn(&Path) -> bool) -> Vec<(PathBuf, Label)> {
+    let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else { return vec![] };
+    let stem = stem.to_string_lossy().to_lowercase();
+    let mut v: Vec<(PathBuf, Label)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| fits(p))
+        .filter_map(|p| {
+            let name = p.file_stem()?.to_string_lossy().into_owned();
+            let tail = suffix(&name, &stem)?;
+            Some((p, tail))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// Подпись по хвосту имени; None, если файл от другого видео («1» и «10»).
+fn suffix(name: &str, stem: &str) -> Option<Label> {
+    let low = name.to_lowercase();
+    let tail = low.strip_prefix(stem)?;
+    if tail.chars().next().is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let tail = tail.trim_matches(|c: char| !c.is_alphanumeric());
+    // «ru», «ru.full», «forced.rus», «WEB-DL.ru»: язык стоит первым или последним, пометки не в счёт.
+    let mut words: Vec<&str> = tail.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mark = |w: &str| matches!(w, "full" | "forced" | "sdh" | "cc" | "default");
+    let own = |w: &&str| !mark(w);
+    let ends = [words.iter().position(own), words.iter().rposition(own)];
+    let Some((at, lang)) = ends.into_iter().flatten().find_map(|i| Some((i, lang::track_no(words[i])?))) else {
+        return Some(Label { near: true, text: tail.into(), ..Label::default() });
+    };
+    words.remove(at);
+    // После языка «hi» значит не хинди, а субтитры для глухих.
+    words.iter_mut().filter(|w| **w == "hi").for_each(|w| *w = "sdh");
+    Some(Label { near: true, lang: Some(lang), text: words.join(" "), n: 0 })
+}
+
+/// UTF-8, UTF-16 или, если не подошло, старая кодировка Windows.
+pub fn decode(b: &[u8]) -> String {
+    let wide = |f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>());
+    if b.starts_with(&[0xff, 0xfe]) {
+        return wide(u16::from_le_bytes);
+    }
+    if b.starts_with(&[0xfe, 0xff]) {
+        return wide(u16::from_be_bytes);
+    }
+    match std::str::from_utf8(b) {
+        Ok(s) => s.trim_start_matches('\u{feff}').into(),
+        Err(_) => lang::old_text(b),
+    }
+}
+
+pub fn parse(s: &str) -> Vec<Cue> {
+    let mut v = vec![];
+    let mut it = s.lines().map(str::trim).peekable();
+    while let Some(l) = it.next() {
+        let Some((a, b)) = l.split_once("-->") else { continue };
+        let (Some(start), Some(end)) = (stamp(a), stamp(b)) else { continue };
+        let mut text = String::new();
+        while let Some(t) = it.next_if(|t| !t.is_empty() && !t.contains("-->")) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&clean(t));
+        }
+        let text = text.trim();
+        if end > start && !text.is_empty() {
+            v.push(Cue { start, end, text: text.into() });
+        }
+    }
+    v.sort_by(|a, b| a.start.total_cmp(&b.start));
+    v
+}
+
+/// «01:02:03,456» или «02:03.456»; после времени в VTT бывают настройки.
+fn stamp(s: &str) -> Option<f64> {
+    let s = s.split_whitespace().next()?.replace(',', ".");
+    s.split(':').try_fold(0.0, |t, p| Some(t * 60.0 + p.parse::<f64>().ok()?))
+}
+
+/// Убирает теги <i> и {\an8}.
+fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(['<', '{']) {
+        out.push_str(&rest[..i]);
+        let t = &rest[i..];
+        let tag = if t.starts_with('<') { t[1..].starts_with(|c: char| c == '/' || c.is_ascii_alphabetic()).then_some('>') } else { t.starts_with("{\\").then_some('}') };
+        match tag.and_then(|c| t.find(c)) {
+            Some(e) => rest = &t[e + 1..],
+            None => {
+                out.push_str(&t[..1]);
+                rest = &t[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("\\h", " ").replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Реплики на момент t; одновременные складываются.
+pub fn at(cues: &[Cue], t: f64) -> String {
+    let n = cues.partition_point(|c| c.start <= t);
+    let v: Vec<&str> = cues[n.saturating_sub(16)..n].iter().filter(|c| t < c.end).map(|c| c.text.as_str()).collect();
+    v.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_srt_and_vtt() {
+        let v = parse("1\r\n00:00:01,500 --> 00:00:03,000\r\n<i>Привет</i>,\r\n{\\an8}мир 1 < 2\r\n\r\n2\r\n01:00:00,000 --> 01:00:01,000\r\nКонец\r\n");
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], Cue { start: 1.5, end: 3.0, text: "Привет,\nмир 1 < 2".into() });
+        assert_eq!(v[1].start, 3600.0);
+        let v = parse("WEBVTT\n\n00:01.000 --> 00:02.000 line:90%\nA &amp; B\n\n00:01.500 --> 00:03.000\nC");
+        assert_eq!((at(&v, 1.2), at(&v, 1.7), at(&v, 2.5), at(&v, 3.0)), ("A & B".into(), "A & B\nC".into(), "C".into(), String::new()));
+        assert!(parse("мусор --> ещё\n\nтекст").is_empty());
+    }
+    #[test]
+    fn reads_encodings() {
+        assert_eq!(decode("\u{feff}Ёж".as_bytes()), "Ёж");
+        assert_eq!(decode(&[0xcf, 0xf0, 0xe8, 0xb8]), "Приё");
+        assert_eq!(decode(&[0xff, 0xfe, 0x16, 0x04]), "Ж");
+    }
+    #[test]
+    fn matches_names() {
+        let show = |name| suffix(name, "фильм").map(|l| l.to_string());
+        assert_eq!(show("Фильм").as_deref(), Some("From file"));
+        assert_eq!(show("Фильм.RU").as_deref(), Some("From file · Russian"));
+        assert_eq!(show("Фильм.режиссёр").as_deref(), Some("From file · режиссёр"));
+        for (name, want) in [
+            ("Фильм.ru.full", "From file · Russian · full"),
+            ("Фильм.RU.Forced", "From file · Russian · forced"),
+            ("Фильм.forced.rus", "From file · Russian · forced"),
+            ("Фильм.en.hi", "From file · English · sdh"),
+            ("Фильм.hi", "From file · Hindi"),
+            ("Фильм.hi.sdh", "From file · Hindi · sdh"),
+            ("Фильм [WEB-DL] (Russian)", "From file · Russian · web dl"),
+            ("Фильм.zh-Hans.default", "From file · Chinese · hans default"),
+            ("Фильм.full", "From file · full"),
+        ] {
+            assert_eq!(show(name).as_deref(), Some(want));
+        }
+        assert_eq!(suffix("10", "1"), None);
+    }
+}

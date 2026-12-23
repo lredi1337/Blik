@@ -1,0 +1,6 @@
+target/
+*.exe
+# Личные файлы установленного плеера
+blik.ini
+blik-*.txt
+defaults-backup.csv
