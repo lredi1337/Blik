@@ -35,7 +35,7 @@ New since the first version:
 - a choice of what happens when everything has played, and command line options;
 - playback goes on by itself after a drive comes back, and your place survives a crash.
 
-RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; an eight-hour test is running on the build before it. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
+RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; the build before it played two videos and music for four hours straight with no memory leak, then survived four hours of the computer sleeping. An unbroken eight-hour run has not been done yet. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why Blik
 
