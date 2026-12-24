@@ -6,7 +6,7 @@
 
 **Video, music and photos in one small, fast player for Windows.**
 
-One 2.3 MB file. No installer, no ads, no network access. Free and open source.
+One 2.5 MB file. No installer, no ads, no network access. Free and open source.
 
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-1f1f23?style=flat-square)](#getting-started)
 [![Rust](https://img.shields.io/badge/made_with-Rust-1f1f23?style=flat-square)](#how-it-is-built)
@@ -35,12 +35,12 @@ New since the first version:
 - a choice of what happens when everything has played, and command line options;
 - playback goes on by itself after a drive comes back, and your place survives a crash.
 
-The memory figures below were measured on 0.2.0, an unpublished version, and will be measured again once RC1 passes its tests. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
+RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; an eight-hour test is running on the build before it. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why Blik
 
-- **It is tiny.** The whole player is one 2.3 MB file. Other open source players take 15 to 150 MB to download.
-- **It is light.** About 8 MB of memory with nothing open and about 47 MB with a Full HD video. MPC-HC took 71 MB for the same video, VLC 226 MB.
+- **It is tiny.** The whole player is one 2.5 MB file. Other open source players take 15 to 150 MB to download.
+- **It is light.** About 8 MB of memory with nothing open and 32 MB with a Full HD test video, where MPC-HC took 64 MB and VLC 218 MB.
 - **It replaces two programs.** Films and music play in the same window where you browse and zoom photos.
 - **It stays out of the way.** Controls appear when you move the mouse, then the picture is all you see.
 - **It speaks your language.** 20 interface languages, chosen on the first start.
@@ -58,28 +58,37 @@ You also get HDR shown correctly on ordinary screens, styled ASS and Blu-ray sub
 
 ### Memory
 
-The same files played on the same laptop, median of three runs:
+The same files played on the same laptop:
 
-| | Blik 0.2.0 | MPC-HC 2.7.3 | VLC 3.0.23 |
+| Memory in use | Blik 1.0.0 RC1 | MPC-HC 2.7.3 | VLC 3.0.23 |
 |---|--:|--:|--:|
-| Full HD video, memory in use | **47 MB** | 71 MB | 226 MB |
-| The same after 15 seeks | **48 MB** | 71 MB | 290 MB |
-| Full HD video, memory reserved | **70 MB** | 200 MB | 270 MB |
-| MP3, memory in use | 15 MB | **10 MB** | 16 MB |
-| MP3, memory reserved | **19 MB** | 91 MB | 50 MB |
+| Full HD H.264 | **32 MB** | 64 MB | 218 MB |
+| Full HD H.264, reserved | **55 MB** | 98 MB | 262 MB |
+| Full HD H.264 with ASS subtitles, 78 Mbit/s | **159 MB** | 186 MB | 248 MB |
+| Full HD HEVC, HDR | 99 MB | **84 MB** | 401 MB |
+| Full HD AV1 | 154 MB | 158 MB | **136 MB** |
+| 4K HEVC 10-bit, 109 Mbit/s | 359 MB | **233 MB** | 1,334 MB |
+| the same, video memory | **185 MB** | 568 MB | 1,170 MB |
+| MP3 | 14 MB | **10 MB** | 16 MB |
+| MP3, reserved | **18 MB** | 91 MB | 50 MB |
+| FLAC | 13 MB | **11 MB** | 17 MB |
 
-"In use" is the private working set, the number Task Manager shows. "Reserved" is the commit size: what the program has asked Windows to set aside, in memory or in the page file. MPC-HC uses less for music. It also uses less for 4K HEVC 10-bit, 125 MB against about 230, but its frames sit separately in video memory and are not part of that number.
+"In use" is the private working set, the number Task Manager shows. "Reserved" is the commit size: what the program has asked Windows to set aside, in memory or in the page file. An ordinary Full HD film takes about 47 MB in Blik.
+
+Blik is not the lightest everywhere. MPC-HC uses less for music, HDR and 4K HEVC 10-bit, although for 4K it takes three times as much video memory and grows to 375 MB after ten seeks; Blik stays at 354. VLC uses a little less for AV1.
+
+In these runs Blik showed every video frame and landed all ten seeks. An earlier AV1 run, while another program was taking up memory, showed only 25% of the frames, so all AV1 runs were repeated: this laptop decodes AV1 on the processor, with little to spare. The first frame appeared 0.3–0.4 s after the start, in VLC after 1–3 s.
 
 <details>
 <summary>How this was measured</summary>
 
-- Laptop: Intel Core i5-8250U, 8 GB of memory, Windows 11 Pro, December 2026.
-- Files: H.264 1920×1080, 30 fps, 10 Mbit/s; MP3. Both were silent.
-- `tools/compare.ps1` does all of it: it starts the players one by one on a hidden desktop, with a 1280×760 window for video, and counts memory together with child processes.
+- Laptop: Intel Core i5-8250U with Intel UHD 620, 8 GB of memory, Windows 11 Pro, December 2026.
+- Files made by `tools/clips.ps1`, 24 fps. Median of three runs; two for 4K and ASS, one for FLAC.
+- `tools/compare.ps1` does all of it: it starts the players one by one on a hidden desktop in windows of the same size, seeks every player to the same places, and counts memory together with child processes.
+- On a hidden desktop MPC-HC decodes but does not draw the picture, so its frames could not be checked and its numbers may be a little low.
 - MPC-HC came with K-Lite Codec Pack and kept its usual output and decoder settings.
-- Blik decodes H.264 and HEVC on the graphics card itself. Other formats go through the Windows decoders or FFmpeg and take more.
-- Processor load is not in the table: it differed more between runs than between players, and stayed at about 10% of one core or less for all three.
-- Players that are not in this table were not measured.
+- Other programs were running, so processor load is not in the table.
+- Players that are not in this table, such as mpv and MPC-BE, were not measured.
 
 </details>
 
@@ -87,7 +96,7 @@ The same files played on the same laptop, median of three runs:
 
 | Player | Windows download | Plays with | Photos | Systems |
 |---|--:|---|---|---|
-| **Blik** | **2.3 MB** | codecs built into Windows, FFmpeg if you add it | browse, zoom, rotate | Windows |
+| **Blik** | **2.5 MB** | codecs built into Windows, FFmpeg if you add it | browse, zoom, rotate | Windows |
 | [MPC-BE](https://github.com/Aleksoid1978/MPC-BE) | 15 MB | its own codecs | – | Windows |
 | [MPC-HC](https://github.com/clsid2/mpc-hc) | 23 MB | its own codecs (LAV Filters) | – | Windows |
 | [QMPlay2](https://github.com/zaps166/QMPlay2) | 25 MB | its own codecs (FFmpeg) | – | Windows, Linux, macOS |

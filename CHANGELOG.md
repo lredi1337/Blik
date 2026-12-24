@@ -10,7 +10,7 @@ Release candidate: no new features are planned before 1.0.0, only fixes.
 - Zoom into a video with Ctrl and the wheel, drag to move the picture, 0 to go back.
 - Skipping parts that are black and silent (off by default, needs FFmpeg).
 - What to do when everything has played: start over, close, sleep or shut down, with 30 seconds to cancel.
-- 4K AV1 no longer loses most of its frames on graphics cards that cannot decode it.
+- Full HD AV1 no longer loses most of its frames on graphics cards that cannot decode it.
 
 **Sound and subtitles**
 - Tracks played through FFmpeg (Ogg, WavPack and others) follow one another without a gap; the silence at the end of Opus tracks is gone.
