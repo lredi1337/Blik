@@ -10,6 +10,9 @@ Release candidate: no new features are planned before 1.0.0, only fixes.
 - Zoom into a video with Ctrl and the wheel, drag to move the picture, 0 to go back.
 - Skipping parts that are black and silent (off by default, needs FFmpeg).
 - What to do when everything has played: start over, close, sleep or shut down, with 30 seconds to cancel.
+- Own reading of MKV, WebM and MP4: Windows kept up to ten seconds of the film in memory, Blik reads one frame at a time. A 4K film takes 194 MB instead of 359, a Full HD film with a high bitrate 34 MB instead of 159. Unusual files are still read by Windows.
+- MP4 picture and sound are in step: the shift written in the file was ignored, so the picture was usually about 0.06 s late.
+- Cut-off and damaged MKV files play and seek further.
 - Full HD AV1 no longer loses most of its frames on graphics cards that cannot decode it.
 
 **Sound and subtitles**
@@ -25,6 +28,8 @@ Release candidate: no new features are planned before 1.0.0, only fixes.
 - If another drive appears under the same letter with a different file at the same path, Blik does not play it instead of yours.
 - The window no longer freezes when a drive or network folder does not answer.
 - The place in the film and the queue are saved every minute, so a crash or power cut loses little.
+- Damaged GIF files that claim a giant size no longer close the player.
+- Windows libraries are loaded only from the Windows folder, never from the folder of `blik.exe`.
 - Shorter texts in 17 languages: some hints did not fit into the settings window.
 
 ## 0.2.0

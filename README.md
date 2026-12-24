@@ -6,7 +6,7 @@
 
 **Video, music and photos in one small, fast player for Windows.**
 
-One 2.5 MB file. No installer, no ads, no network access. Free and open source.
+One 2.6 MB file. No installer, no ads, no network access. Free and open source.
 
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-1f1f23?style=flat-square)](#getting-started)
 [![Rust](https://img.shields.io/badge/made_with-Rust-1f1f23?style=flat-square)](#how-it-is-built)
@@ -27,7 +27,7 @@ The code here is **1.0.0 RC1**, and it is still being tested. The download butto
 
 New since the first version:
 
-- own H.264 and HEVC decoding on the graphics card, with about half the memory for Full HD video;
+- own H.264 and HEVC decoding on the graphics card, and own reading of MKV and MP4: a Full HD film takes about a third of the memory it used to;
 - 4K at 60 frames per second, HDR and 10-bit colours, picture settings;
 - music without gaps, a ten-band equaliser, exclusive output;
 - ASS subtitles checked against libass, picture subtitles, a second subtitle track;
@@ -35,12 +35,12 @@ New since the first version:
 - a choice of what happens when everything has played, and command line options;
 - playback goes on by itself after a drive comes back, and your place survives a crash.
 
-RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; the build before it played two videos and music for four hours straight with no memory leak, then survived four hours of the computer sleeping. An unbroken eight-hour run has not been done yet. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
+RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; an earlier build played two videos and music for four hours straight with no memory leak, then survived four hours of the computer sleeping. An unbroken eight-hour run has not been done yet. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why Blik
 
-- **It is tiny.** The whole player is one 2.5 MB file. Other open source players take 15 to 150 MB to download.
-- **It is light.** About 8 MB of memory with nothing open and 32 MB with a Full HD test video, where MPC-HC took 64 MB and VLC 218 MB.
+- **It is tiny.** The whole player is one 2.6 MB file. Other open source players take 15 to 150 MB to download.
+- **It is light.** About 8 MB of memory with nothing open and 30 MB with a Full HD test video, where MPC-HC took 64 MB and VLC 218 MB. In 4K it takes 194 MB, MPC-HC 237 MB.
 - **It replaces two programs.** Films and music play in the same window where you browse and zoom photos.
 - **It stays out of the way.** Controls appear when you move the mouse, then the picture is all you see.
 - **It speaks your language.** 20 interface languages, chosen on the first start.
@@ -62,20 +62,20 @@ The same files played on the same laptop:
 
 | Memory in use | Blik 1.0.0 RC1 | MPC-HC 2.7.3 | VLC 3.0.23 |
 |---|--:|--:|--:|
-| Full HD H.264 | **32 MB** | 64 MB | 218 MB |
-| Full HD H.264, reserved | **55 MB** | 98 MB | 262 MB |
-| Full HD H.264 with ASS subtitles, 78 Mbit/s | **159 MB** | 186 MB | 248 MB |
-| Full HD HEVC, HDR | 99 MB | **84 MB** | 401 MB |
-| Full HD AV1 | 154 MB | 158 MB | **136 MB** |
-| 4K HEVC 10-bit, 109 Mbit/s | 359 MB | **233 MB** | 1,334 MB |
-| the same, video memory | **185 MB** | 568 MB | 1,170 MB |
+| Full HD H.264 | **30 MB** | 64 MB | 218 MB |
+| Full HD H.264, reserved | **52 MB** | 98 MB | 262 MB |
+| Full HD H.264 with ASS subtitles, 78 Mbit/s | **34 MB** | 185 MB | 248 MB |
+| Full HD HEVC, HDR | **81 MB** | 85 MB | 401 MB |
+| Full HD AV1 | **122 MB** | 155 MB | 137 MB |
+| 4K HEVC 10-bit, 109 Mbit/s | **194 MB** | 237 MB | 1,334 MB |
+| the same, video memory | **191 MB** | 562 MB | 1,170 MB |
 | MP3 | 14 MB | **10 MB** | 16 MB |
 | MP3, reserved | **18 MB** | 91 MB | 50 MB |
 | FLAC | 13 MB | **11 MB** | 17 MB |
 
-"In use" is the private working set, the number Task Manager shows. "Reserved" is the commit size: what the program has asked Windows to set aside, in memory or in the page file. An ordinary Full HD film takes about 47 MB in Blik.
+"In use" is the private working set, the number Task Manager shows. "Reserved" is the commit size: what the program has asked Windows to set aside, in memory or in the page file. An ordinary Full HD film takes about 35 MB in Blik.
 
-Blik is not the lightest everywhere. MPC-HC uses less for music, HDR and 4K HEVC 10-bit, although for 4K it takes three times as much video memory and grows to 375 MB after ten seeks; Blik stays at 354. VLC uses a little less for AV1.
+Blik was the lightest with every video here. After ten seeks in the 4K file it holds 216 MB and MPC-HC 374 MB. Music is the exception: MPC-HC uses 2–4 MB less there, because Blik draws its window with the graphics card.
 
 In these runs Blik showed every video frame and landed all ten seeks. An earlier AV1 run, while another program was taking up memory, showed only 25% of the frames, so all AV1 runs were repeated: this laptop decodes AV1 on the processor, with little to spare. The first frame appeared 0.3–0.4 s after the start, in VLC after 1–3 s.
 
@@ -83,7 +83,7 @@ In these runs Blik showed every video frame and landed all ten seeks. An earlier
 <summary>How this was measured</summary>
 
 - Laptop: Intel Core i5-8250U with Intel UHD 620, 8 GB of memory, Windows 11 Pro, December 2026.
-- Files made by `tools/clips.ps1`, 24 fps. Median of three runs; two for 4K and ASS, one for FLAC.
+- Files made by `tools/clips.ps1`, 24 fps. Median of three runs; one for FLAC. VLC was measured with a slightly older build of Blik next to it, except for AV1.
 - `tools/compare.ps1` does all of it: it starts the players one by one on a hidden desktop in windows of the same size, seeks every player to the same places, and counts memory together with child processes.
 - On a hidden desktop MPC-HC decodes but does not draw the picture, so its frames could not be checked and its numbers may be a little low.
 - MPC-HC came with K-Lite Codec Pack and kept its usual output and decoder settings.
@@ -96,7 +96,7 @@ In these runs Blik showed every video frame and landed all ten seeks. An earlier
 
 | Player | Windows download | Plays with | Photos | Systems |
 |---|--:|---|---|---|
-| **Blik** | **2.5 MB** | codecs built into Windows, FFmpeg if you add it | browse, zoom, rotate | Windows |
+| **Blik** | **2.6 MB** | codecs built into Windows, FFmpeg if you add it | browse, zoom, rotate | Windows |
 | [MPC-BE](https://github.com/Aleksoid1978/MPC-BE) | 15 MB | its own codecs | – | Windows |
 | [MPC-HC](https://github.com/clsid2/mpc-hc) | 23 MB | its own codecs (LAV Filters) | – | Windows |
 | [QMPlay2](https://github.com/zaps166/QMPlay2) | 25 MB | its own codecs (FFmpeg) | – | Windows, Linux, macOS |
@@ -314,6 +314,7 @@ Comments in the code are in Russian.
 | `gapless.rs` | how much silence the encoder added to a track |
 | `sheet.rs`, `cut.rs`, `dark.rs` | contact sheet, exact cutting, finding dark parts |
 | `hard.rs`, `bits.rs`, `h264.rs`, `hevc.rs` | own H.264 and HEVC decoding on the graphics card |
+| `demux.rs`, `mkv.rs`, `mp4.rs` | own reading of MKV and MP4, one frame at a time |
 | `pics.rs` | picture subtitles |
 | `ff.rs` | fallback engine: external `ffmpeg.exe` and `ffprobe.exe` |
 | `sound.rs` | list of audio devices and the chosen one |

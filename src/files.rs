@@ -103,7 +103,7 @@ pub fn gather(mut from: Vec<PathBuf>, have: &[PathBuf]) -> (Vec<PathBuf>, bool) 
     for p in from {
         let part = if is_playlist(&p) {
             // Порядок в плейлисте задал человек.
-            std::fs::read(&p).map(|b| parse_playlist(&crate::subs::decode(&b), p.parent().unwrap_or(Path::new("")))).unwrap_or_default()
+            small(&p).map(|b| parse_playlist(&crate::subs::decode(&b), p.parent().unwrap_or(Path::new("")))).unwrap_or_default()
         } else if p.is_dir() {
             siblings(&p.join("_"))
         } else {
@@ -221,6 +221,15 @@ pub fn trouble(p: &Path) -> Option<Trouble> {
 pub fn plain_photo(p: &Path) -> bool {
     let e = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     ["jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "ico", "cur", "svg", "jxr", "wdp", "hdp"].contains(&e.as_str())
+}
+
+/// Весь файл, если он не слишком велик: под видом списка или рисунка бывает что угодно.
+pub fn small(p: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MOST: u64 = 64 << 20;
+    let mut b = vec![];
+    let n = std::fs::File::open(p).ok()?.take(MOST + 1).read_to_end(&mut b).ok()?;
+    (n as u64 <= MOST).then_some(b)
 }
 
 /// Пишет файл целиком или никак: сбой посреди записи не должен стереть прежний.

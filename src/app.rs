@@ -1530,7 +1530,7 @@ impl App {
         self.loading_full = false;
         if is_svg(&p) {
             let side = unsafe { GetSystemMetrics(SM_CXSCREEN).max(GetSystemMetrics(SM_CYSCREEN)).max(1280) } as f32;
-            let r = std::fs::read(&p).ok().and_then(|b| self.g.svg(&b, side).ok());
+            let r = files::small(&p).and_then(|b| self.g.svg(&b, side).ok());
             match r {
                 Some((bmp, w, h)) => self.set_photo(Photo { path: p, bmp, size: (w as f32, h as f32), orient: 1, full: true, gif: None }),
                 None => self.fail_file("e_svg"),

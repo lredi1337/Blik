@@ -70,7 +70,7 @@ impl App {
     }
 
     pub fn import(&mut self, from: &Path) {
-        let s = std::fs::read(from).map(|b| subs::decode(&b)).unwrap_or_default();
+        let s = crate::files::small(from).map(|b| subs::decode(&b)).unwrap_or_default();
         let mut c = Config::load();
         if !c.take(&s) {
             return self.say(tr("set_bad"));

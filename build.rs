@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets");
+    // Системные библиотеки берём только из папки Windows: чужая dll рядом с blik.exe не загрузится.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     let mut r = winresource::WindowsResource::new();
     r.set_icon_with_id("assets/blik.ico", "1");
     // Значки файлов, см. register.rs.

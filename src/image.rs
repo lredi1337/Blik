@@ -1,7 +1,7 @@
 //! Декодирование фото через WIC (кодеки Windows), в рабочем потоке.
 
 use std::path::Path;
-use windows::Win32::Foundation::{E_FAIL, GENERIC_READ};
+use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, GENERIC_READ};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToUInt32WithDefault};
 use windows::Win32::System::Com::*;
@@ -108,7 +108,10 @@ unsafe fn decode(f: &IWICImagingFactory, d: &IWICBitmapDecoder, fit: (u32, u32))
         }
         let c = f.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut data = vec![0u8; w as usize * h as usize * 4];
+        // Большому фото может не хватить памяти: это повод отказать, а не закрыться.
+        let (mut data, n) = (Vec::new(), w as usize * h as usize * 4);
+        data.try_reserve_exact(n).map_err(|_| Error::from(E_OUTOFMEMORY))?;
+        data.resize(n, 0u8);
         c.CopyPixels(std::ptr::null(), w * 4, &mut data)?;
         Ok(Img { w, h, data, ow, oh, orient, animated })
     }
@@ -139,6 +142,9 @@ unsafe fn to_srgb(f: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, src: &I
     }
 }
 
+/// Больше точек в кадре анимации не берём: это уже 256 МБ памяти. Такой GIF покажем неподвижным.
+const GIF_ROOM: u64 = 1 << 26;
+
 /// Анимированный GIF: кадры декодируются по одному, в памяти живёт только холст.
 pub struct Gif {
     f: IWICImagingFactory,
@@ -160,7 +166,7 @@ impl Gif {
             let q = d.GetMetadataQueryReader()?;
             let w = meta(&q, w!("/logscrdesc/Width")).unwrap_or(0);
             let h = meta(&q, w!("/logscrdesc/Height")).unwrap_or(0);
-            if w == 0 || h == 0 {
+            if w == 0 || h == 0 || w as u64 * h as u64 > GIF_ROOM {
                 return Err(E_FAIL.into());
             }
             let count = d.GetFrameCount()?;
@@ -186,6 +192,9 @@ impl Gif {
             let fr = self.d.GetFrame(self.idx)?;
             let (mut w, mut h) = (0, 0);
             fr.GetSize(&mut w, &mut h)?;
+            if w as u64 * h as u64 > GIF_ROOM {
+                return Err(E_FAIL.into());
+            }
             let q = fr.GetMetadataQueryReader()?;
             let x = meta(&q, w!("/imgdesc/Left")).unwrap_or(0).min(self.w);
             let y = meta(&q, w!("/imgdesc/Top")).unwrap_or(0).min(self.h);

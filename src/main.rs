@@ -7,6 +7,7 @@ mod bits;
 mod boost;
 mod cut;
 mod dark;
+mod demux;
 mod ff;
 mod files;
 mod fx;
@@ -20,6 +21,10 @@ mod image;
 mod keys;
 mod lang;
 mod mf;
+mod mkv;
+mod mp4;
+#[cfg(test)]
+mod noise;
 mod register;
 mod report;
 mod screen;

@@ -507,10 +507,8 @@ impl Source {
             MFCreateAttributes(&mut a, 1)?;
             let a = a.ok_or(Error::from(E_FAIL))?;
             a.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?;
-            let r = MFCreateSourceReaderFromByteStream(&bytes(path)?, &a)?;
-            let mut p = std::ptr::null_mut();
-            r.GetServiceForStream(FILE, &GUID::zeroed(), &IMFMediaSource::IID, &mut p)?;
-            Ok((r, Source(IMFMediaSource::from_raw(p))))
+            let s = Source(source(path)?);
+            Ok((MFCreateSourceReaderFromMediaSource(&s.0, &a)?, s))
         }
     }
     /// Тот же файл с декодером Windows: второй раз его не открываем.
@@ -530,9 +528,33 @@ fn bytes(path: &Path) -> Result<IMFByteStream> {
     }
 }
 
+/// Файл с картинкой: читаем сами, а если он непривычный, отдаём Windows.
+fn source(path: &Path) -> Result<IMFMediaSource> {
+    crate::demux::open(path, || windows(path)).map_or_else(|| windows(path), Ok)
+}
+
+/// Чтение Windows.
+fn windows(path: &Path) -> Result<IMFMediaSource> {
+    unsafe {
+        let (mut kind, mut s) = (MF_OBJECT_TYPE::default(), None);
+        let flags = MF_RESOLUTION_MEDIASOURCE.0 | MF_RESOLUTION_CONTENT_DOES_NOT_HAVE_TO_MATCH_EXTENSION_OR_MIME_TYPE.0;
+        MFCreateSourceResolver()?.CreateObjectFromByteStream(&bytes(path)?, None, flags as u32, None, &mut kind, &mut s)?;
+        s.ok_or(Error::from(E_FAIL))?.cast()
+    }
+}
+
 /// Открывает файл для чтения. manager: декодировать видеокартой.
 pub fn reader(path: &Path, manager: Option<&IMFDXGIDeviceManager>, low: bool) -> Result<IMFSourceReader> {
-    unsafe { MFCreateSourceReaderFromByteStream(&bytes(path)?, &wants(manager, low, false)?) }
+    unsafe { MFCreateSourceReaderFromMediaSource(&source(path)?, &wants(manager, low, false)?) }
+}
+
+#[cfg(test)]
+pub fn theirs(path: &Path) -> Result<IMFSourceReader> {
+    unsafe { MFCreateSourceReaderFromMediaSource(&windows(path)?, None) }
+}
+#[cfg(test)]
+pub fn ours(path: &Path) -> Option<IMFSourceReader> {
+    unsafe { MFCreateSourceReaderFromMediaSource(&crate::demux::open(path, || windows(path))?, None).ok() }
 }
 
 /// Как читать файл. keep: не закрывать его вместе с чтением.
@@ -1145,7 +1167,8 @@ fn film(c: &Ctl, mut s: Arc<Shared>, path: &Path, m: &IMFDXGIDeviceManager, dev:
         // Чересстрочное: кадр после next, кадр перед показанным и ждёт ли своего часа второе поле.
         let (mut ahead, mut past, mut second): (Option<(Pix, f64)>, Option<Pix>, bool) = (None, None, false);
         // Куда перематываем; кадры раньше этого места пропускаем.
-        let mut aim: Option<(f64, bool)> = Some((0.0, true));
+        // Кадры до нуля в файле бывают: они нужны только декодеру.
+        let mut aim: Option<(f64, bool)> = Some((0.0, false));
         let mut answer = false;
         let (mut end, mut told, mut prev, mut late_run) = (false, false, -1.0, 0);
         // Сколько кадров пропущено почти подряд.
