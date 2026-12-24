@@ -3,23 +3,40 @@
 mod app;
 mod ass;
 mod assdraw;
+mod bits;
 mod boost;
+mod cut;
+mod dark;
 mod ff;
 mod files;
+mod fx;
+mod gapless;
 mod gfx;
 mod gpu;
+mod h264;
+mod hard;
+mod hevc;
 mod image;
 mod keys;
 mod lang;
 mod mf;
 mod register;
+mod report;
+mod screen;
 mod settings;
+mod sheet;
+mod shell;
 mod sound;
 mod subs;
+mod look;
+mod own;
+mod pics;
+mod pcm;
 mod ui;
+mod yuv;
 
 use crate::lang::{tr, trf};
-use app::{Act, App, Cursor};
+use app::{Act, App, Cursor, after::Wish};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
@@ -40,6 +57,7 @@ pub const WM_MF: u32 = WM_APP + 1;
 pub const WM_FF: u32 = WM_APP + 2;
 pub const WM_WAKE: u32 = WM_APP + 3;
 pub const WM_SOUND: u32 = WM_APP + 4;
+pub const WM_PANEL: u32 = WM_APP + 5;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -48,6 +66,8 @@ thread_local! {
 }
 
 fn main() {
+    // Нет диска в приводе: ошибку покажем сами, без системного окна.
+    unsafe { windows::Win32::System::Diagnostics::Debug::SetErrorMode(windows::Win32::System::Diagnostics::Debug::SEM_FAILCRITICALERRORS) };
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let cfg = files::Config::load();
     lang::set(if cfg.fresh { "en" } else { &cfg.lang });
@@ -57,25 +77,47 @@ fn main() {
         register::run(a == "--register");
         return;
     }
+    let mut wish = Wish::default();
+    let mut plain = false;
+    let mut asks: Vec<std::ffi::OsString> = vec![];
+    let args: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .filter(|a| {
+            // После «--» идут только файлы, даже если их имена начинаются с дефисов.
+            plain |= a == "--";
+            let ask = !plain && a.to_str().is_some_and(|s| wish.add(s));
+            if ask {
+                asks.push(a.clone());
+            }
+            // Незнакомая команда (из другой версии) не файл: пропускаем её.
+            let odd = !plain && !ask && a.to_string_lossy().starts_with("--") && !std::path::Path::new(a).exists();
+            !ask && !odd && a != "--"
+        })
+        .collect();
     let files: Vec<PathBuf> = args.iter().filter(|a| !a.is_empty()).map(PathBuf::from).map(|f| std::path::absolute(&f).unwrap_or(f)).collect();
     // Каждый файл в своём окне: только сообщаем о себе, файл не отдаём.
-    let one = cfg.opts[settings::ONE_WINDOW] == 1;
-    if hand_over(if one { &files } else { &[] }) {
+    let one = cfg.opts[settings::ONE_WINDOW] == 1 && !wish.new;
+    if hand_over(if one { &files } else { &[] }, &asks) {
         return;
     }
-    if let Err(e) = run(files) {
+    report::watch();
+    let r = run(files, wish);
+    shell::finish();
+    if let Err(e) = r {
         unsafe {
             MessageBoxW(None, &HSTRING::from(trf("e_start", &[&e])), w!("Blik"), MB_ICONERROR);
         }
     }
 }
 
+static TASKBAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
 /// Метка нашего сообщения WM_COPYDATA с путём к файлу.
 const OPEN: usize = 0x426c_696b;
 
 /// Отдаёт файлы уже открытому окну Blik; false: такого нет, открываем своё.
 /// Запуск без файла всегда даёт новое окно.
-fn hand_over(files: &[PathBuf]) -> bool {
+fn hand_over(files: &[PathBuf], asks: &[std::ffi::OsString]) -> bool {
     let start = std::time::Instant::now();
     loop {
         unsafe {
@@ -91,7 +133,7 @@ fn hand_over(files: &[PathBuf]) -> bool {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 let _ = AllowSetForegroundWindow(pid);
-                let s: Vec<u16> = files.iter().flat_map(|f| HSTRING::from(f.as_path()).to_vec().into_iter().chain([10])).collect();
+                let s: Vec<u16> = asks.iter().map(|a| HSTRING::from(a.as_os_str())).chain(files.iter().map(|f| HSTRING::from(f.as_path()))).flat_map(|f| f.to_vec().into_iter().chain([10])).collect();
                 let d = COPYDATASTRUCT { dwData: OPEN, cbData: s.len() as u32 * 2, lpData: s.as_ptr() as _ };
                 let mut done = 0;
                 SendMessageTimeoutW(hwnd, WM_COPYDATA, WPARAM(0), LPARAM(&d as *const _ as isize), SMTO_ABORTIFHUNG, 3000, Some(&mut done));
@@ -109,7 +151,7 @@ fn hand_over(files: &[PathBuf]) -> bool {
     }
 }
 
-fn run(files: Vec<PathBuf>) -> Result<()> {
+fn run(files: Vec<PathBuf>, wish: Wish) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
@@ -154,6 +196,9 @@ fn run(files: Vec<PathBuf>) -> Result<()> {
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc)?;
         let mut app = App::new(hwnd, rc.right as u32, rc.bottom as u32, GetDpiForWindow(hwnd) as f32, &cfg, files.first().filter(|_| !cfg.fresh).map(|f| f.as_path()))?;
+        if wish != Wish::default() {
+            app.grant(wish, files.first().map(|f| f.as_path()));
+        }
         if cfg.fresh {
             app.welcome(files);
         } else if files.is_empty() {
@@ -239,13 +284,41 @@ fn perform(hwnd: HWND, acts: Vec<Act>) {
                     with(hwnd, |a| a.recycled(&path, next, ok));
                 }
                 Act::OpenDialog { add } => {
-                    let v = open_dialog(hwnd);
+                    let v = open_dialog(hwnd, None);
                     if !v.is_empty() {
                         with(hwnd, |a| if add { a.append(v) } else { a.open_many(v) });
                     }
                 }
+                Act::Update => {
+                    let page = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+                    ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(page), None, None, SW_SHOWNORMAL);
+                }
+                Act::SaveSet => {
+                    if let Some(p) = save_dialog(hwnd, tr("settings"), "Blik settings", w!("*.ini"), w!("ini")) {
+                        with(hwnd, |a| a.export(&p));
+                    }
+                }
+                Act::LoadSet => {
+                    if let Some(p) = open_dialog(hwnd, Some((tr("settings"), "*.ini"))).pop() {
+                        with(hwnd, |a| a.import(&p));
+                    }
+                }
+                Act::Screen => {
+                    if !next_screen(hwnd) {
+                        with(hwnd, |a| a.one_screen());
+                    }
+                }
+                Act::Power { off: true } => {
+                    let dir = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_default();
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new(dir.join("System32").join("shutdown.exe")).args(["/s", "/t", "0"]).creation_flags(0x0800_0000).spawn();
+                }
+                Act::Power { off: false } => {
+                    // Отвечает, только когда компьютер проснётся: окно держать нельзя.
+                    std::thread::spawn(|| windows::Win32::System::Power::SetSuspendState(0, 0, 0));
+                }
                 Act::SaveList => {
-                    if let Some(p) = save_dialog(hwnd) {
+                    if let Some(p) = save_dialog(hwnd, tr("playlist"), tr("playlist"), w!("*.m3u8"), w!("m3u8")) {
                         with(hwnd, |a| a.save_list(&p));
                     }
                 }
@@ -263,23 +336,23 @@ fn item_path(i: IShellItem) -> Result<PathBuf> {
     }
 }
 
-fn save_dialog(hwnd: HWND) -> Option<PathBuf> {
+fn save_dialog(hwnd: HWND, kind: &str, file: &str, spec: PCWSTR, ext: PCWSTR) -> Option<PathBuf> {
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let name = HSTRING::from(tr("playlist"));
-        d.SetFileTypes(&[Common::COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.m3u8") }]).ok()?;
-        d.SetDefaultExtension(w!("m3u8")).ok()?;
-        d.SetFileName(&name).ok()?;
+        let name = HSTRING::from(kind);
+        d.SetFileTypes(&[Common::COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: spec }]).ok()?;
+        d.SetDefaultExtension(ext).ok()?;
+        d.SetFileName(&HSTRING::from(file)).ok()?;
         d.Show(Some(hwnd)).ok()?;
         item_path(d.GetResult().ok()?).ok()
     }
 }
 
-fn open_dialog(hwnd: HWND) -> Vec<PathBuf> {
+fn open_dialog(hwnd: HWND, only: Option<(&str, &str)>) -> Vec<PathBuf> {
     let pick = || unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let pat = HSTRING::from(files::pattern());
-        let (ours, all) = (HSTRING::from(tr("types")), HSTRING::from(tr("all_files")));
+        let pat = HSTRING::from(only.map_or_else(files::pattern, |o| o.1.into()));
+        let (ours, all) = (HSTRING::from(only.map_or(tr("types"), |o| o.0)), HSTRING::from(tr("all_files")));
         let types = [
             Common::COMDLG_FILTERSPEC { pszName: PCWSTR(ours.as_ptr()), pszSpec: PCWSTR(pat.as_ptr()) },
             Common::COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
@@ -293,10 +366,71 @@ fn open_dialog(hwnd: HWND) -> Vec<PathBuf> {
     pick().unwrap_or_default()
 }
 
+/// Все мониторы слева направо.
+fn screens() -> Vec<(HMONITOR, RECT, RECT)> {
+    unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(m, &mut mi).as_bool() {
+                (*(to.0 as *mut Vec<(HMONITOR, RECT, RECT)>)).push((m, mi.rcMonitor, mi.rcWork));
+            }
+        }
+        BOOL(1)
+    }
+    let mut v: Vec<(HMONITOR, RECT, RECT)> = vec![];
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    v.sort_by_key(|m| (m.1.left, m.1.top));
+    v
+}
+
+/// То же место относительно другого монитора; окно остаётся целиком на нём.
+fn moved(r: RECT, from: RECT, to: RECT) -> RECT {
+    let (w, h) = ((r.right - r.left).min(to.right - to.left), (r.bottom - r.top).min(to.bottom - to.top));
+    let x = (to.left + r.left - from.left).clamp(to.left, to.right - w);
+    let y = (to.top + r.top - from.top).clamp(to.top, to.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// Переносит окно на следующий монитор; false: монитор один.
+fn next_screen(hwnd: HWND) -> bool {
+    let all = screens();
+    unsafe {
+        let now = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let Some(i) = all.iter().position(|m| m.0 == now).filter(|_| all.len() > 1) else { return false };
+        let (from, to) = (all[i], all[(i + 1) % all.len()]);
+        let place = |r: RECT| {
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
+            // Во весь экран: и вернуться потом надо на новый монитор.
+            SAVED.with(|s| *s.borrow_mut() = moved(*s.borrow(), from.2, to.2));
+            place(to.1);
+        } else {
+            let max = IsZoomed(hwnd).as_bool();
+            if max {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            place(moved(r, from.2, to.2));
+            if max {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+    true
+}
+
+thread_local! {
+    /// Место окна до перехода на весь экран.
+    static SAVED: RefCell<RECT> = RefCell::default();
+}
+
 /// Признак развёрнутого окна не снимаем: иначе при выходе Windows сначала сжимает
 /// окно до обычного размера и только потом разворачивает, и видно мигание.
 fn fullscreen(hwnd: HWND, on: bool) {
-    thread_local!(static SAVED: RefCell<RECT> = RefCell::default());
     const FRAME: isize = (WS_CAPTION.0 | WS_THICKFRAME.0) as isize;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -445,6 +579,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(hwnd, |a| a.right_click(x, y));
                 zero
             }
+            WM_MBUTTONDOWN => {
+                with(hwnd, |a| a.middle_click());
+                zero
+            }
+            WM_XBUTTONDOWN => {
+                with(hwnd, |a| a.side_click(if (wp.0 >> 16) & 0xffff == 1 { -1 } else { 1 }));
+                LRESULT(1)
+            }
             WM_CAPTURECHANGED => {
                 with(hwnd, |a| a.capture_lost());
                 zero
@@ -467,6 +609,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(hwnd, |a| a.key(VIRTUAL_KEY(wp.0 as u16), ctrl, shift, lp.0 & (1 << 30) != 0));
                 zero
             }
+            WM_KEYUP => {
+                with(hwnd, |a| a.key_up(VIRTUAL_KEY(wp.0 as u16)));
+                zero
+            }
+            WM_KILLFOCUS => {
+                with(hwnd, |a| a.stop_hold());
+                zero
+            }
+            WM_CHAR => {
+                with(hwnd, |a| a.typed(wp.0 as u32));
+                zero
+            }
             WM_APPCOMMAND => {
                 let cmd = ((lp.0 >> 16) as u32) & 0xfff;
                 if with(hwnd, |a| a.media_key(cmd)) == Some(true) { LRESULT(1) } else { def() }
@@ -480,6 +634,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_SIZE => {
+                with(hwnd, |a| a.set_away(wp.0 as u32 == SIZE_MINIMIZED));
                 if wp.0 as u32 != SIZE_MINIMIZED && !REFRAME.get() {
                     let (w, h) = ((lp.0 & 0xffff) as u32, ((lp.0 >> 16) & 0xffff) as u32);
                     with(hwnd, |a| a.resized(w, h, wp.0 as u32 == SIZE_MAXIMIZED));
@@ -499,7 +654,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 zero
             }
             WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
-                with(hwnd, |a| a.modal = msg == WM_ENTERSIZEMOVE);
+                with(hwnd, |a| {
+                    a.modal = msg == WM_ENTERSIZEMOVE;
+                    // Окно могли перетащить на экран с HDR.
+                    if !a.modal {
+                        a.check_hdr();
+                    }
+                });
                 zero
             }
             WM_TIMER | WM_MF | WM_FF | WM_WAKE => {
@@ -518,6 +679,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 zero
             }
+            // Кнопки на миниатюре в панели задач.
+            WM_COMMAND if (wp.0 >> 16) as u32 & 0xffff == THBN_CLICKED => {
+                with(hwnd, |a| a.remote(wp.0 & 0xffff, true));
+                zero
+            }
+            WM_PANEL => {
+                with(hwnd, |a| a.remote(wp.0, false));
+                zero
+            }
+            // Сменилось разрешение: полный экран должен остаться полным.
+            WM_DISPLAYCHANGE => {
+                if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
+                    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                    let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+                    let r = mi.rcMonitor;
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                with(hwnd, |a| a.check_hdr());
+                def()
+            }
             WM_SOUND => {
                 with(hwnd, |a| a.device_changed());
                 zero
@@ -529,8 +710,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     return zero;
                 }
                 let u = std::slice::from_raw_parts(d.lpData as *const u16, d.cbData as usize / 2);
-                let v = u.split(|c| *c == 10).filter(|s| !s.is_empty()).map(|s| PathBuf::from(HSTRING::from_wide(s).to_os_string())).collect();
-                if with(hwnd, |a| a.receive(v)).is_none() {
+                // Пути полные, поэтому с командами их не спутать.
+                let mut wish = Wish::default();
+                let v: Vec<PathBuf> = u
+                    .split(|c| *c == 10)
+                    .filter(|s| !s.is_empty() && !wish.add(&String::from_utf16_lossy(s)))
+                    .map(|s| PathBuf::from(HSTRING::from_wide(s).to_os_string()))
+                    .collect();
+                let done = with(hwnd, |a| {
+                    if wish != Wish::default() {
+                        a.grant(wish, v.first().map(|f| f.as_path()));
+                    }
+                    a.receive(v)
+                });
+                if done.is_none() {
                     return zero;
                 }
                 if IsIconic(hwnd).as_bool() {
@@ -553,13 +746,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = SetForegroundWindow(hwnd);
                 zero
             }
+            // Компьютер засыпает: останавливаемся и запоминаем место.
+            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMSUSPEND => {
+                with(hwnd, |a| a.doze());
+                LRESULT(1)
+            }
+            WM_DEVICECHANGE if wp.0 as u32 == DBT_DEVICEARRIVAL => {
+                with(hwnd, |a| a.drive_came());
+                LRESULT(1)
+            }
             // Выключение компьютера: WM_CLOSE не придёт, а место в фильме надо запомнить.
             WM_ENDSESSION if wp.0 != 0 => {
-                with(hwnd, |a| a.save_config());
+                with(hwnd, |a| {
+                    a.leave_hdr();
+                    a.save_config();
+                });
                 zero
             }
             WM_CLOSE => {
                 with(hwnd, |a| {
+                    a.leave_hdr();
                     a.save_config();
                     a.drop_fonts();
                 });
@@ -568,6 +774,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
+                zero
+            }
+            // Проводник запустился заново.
+            m if m >= 0xC000 && m == *TASKBAR.get_or_init(|| RegisterWindowMessageW(w!("TaskbarButtonCreated"))) => {
+                with(hwnd, |a| a.reshell());
                 zero
             }
             _ => def(),

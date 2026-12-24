@@ -2,6 +2,8 @@
 
 use crate::assdraw::{Painter, View as SubView};
 use crate::ff::{self, Ff};
+use crate::fx;
+use crate::shell;
 use crate::files::{self, Config, Kind, Tags};
 use crate::gfx::{Gfx, R};
 use crate::gpu::{Decoders, Decoding, Watch};
@@ -9,21 +11,27 @@ use crate::image::{self, Gif, Img};
 use crate::keys::{self, Do, Keys};
 use crate::lang::{self, Label, tr, trf};
 use crate::mf::{Ctx, Mf};
+use crate::look::{Show, Tone, Tune};
 use crate::settings::{self as set, Job, Line, Opts, TABS};
 use crate::sound;
 use crate::subs::{self, Lines};
 use crate::ui::ROW;
+use crate::yuv::Yuv;
 use crate::{WM_FF, WM_MF, WM_SOUND, WM_WAKE};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Power::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_numerics::Matrix3x2;
+use windows::core::PCWSTR;
 
 pub enum Act {
     Minimize,
@@ -38,6 +46,14 @@ pub enum Act {
     /// add: выбранное добавить в очередь, а не открыть.
     OpenDialog { add: bool },
     SaveList,
+    SaveSet,
+    LoadSet,
+    /// Страница с последней версией в браузере.
+    Update,
+    /// На следующий монитор.
+    Screen,
+    /// Усыпить компьютер; off: выключить.
+    Power { off: bool },
 }
 
 enum Msg {
@@ -45,9 +61,21 @@ enum Msg {
     List { of: PathBuf, list: Vec<PathBuf> },
     Probe { id: u32, info: Option<ff::Info> },
     Tags { id: u32, tags: Tags },
+    Stamp { id: u32, stamp: Option<files::Stamp> },
+    /// Чёрные участки: начало и конец.
+    Dark { id: u32, list: Vec<(f64, f64)> },
+    /// Сведения о следующем треке, который тоже сыграет FFmpeg.
+    Ahead { id: u32, path: PathBuf, info: Option<ff::Info> },
+    /// Диск с оборванным файлом вернулся; same: файл на нём прежний.
+    Back { id: u32, same: bool },
     /// Сведения только для статистики.
     Info { id: u32, info: Option<ff::Info> },
     Shot { ok: bool },
+    /// Фрагмент сохранён: куда и на сколько секунд раньше он начался.
+    Exact { done: Option<(PathBuf, bool)> },
+    Part { done: Option<(PathBuf, f64)> },
+    /// Исправленные субтитры записаны в файл.
+    SubSaved { id: u32, to: Option<PathBuf> },
     Bars { id: u32, area: ff::Area },
     /// mute: Media Foundation не нашла в файле звука.
     Tracks { id: u32, mute: bool, info: ff::Info, files: Vec<(PathBuf, Label)>, sounds: Vec<(PathBuf, Label)> },
@@ -79,6 +107,11 @@ pub enum Id {
     Loop,
     /// Повтор фрагмента.
     Ab,
+    /// Пропустить заставку.
+    Skip,
+    /// Окошко следующей серии: включить сейчас, отменить.
+    NextNow,
+    NextNo,
     /// Таймер сна.
     Sleep,
     /// Время: щелчок меняет прошедшее на оставшееся.
@@ -93,8 +126,15 @@ pub enum Id {
     Row(u16),
     /// Крестик в строке очереди.
     Drop(u16),
+    /// Переименовать закладку.
+    Pen(u16),
     /// Кнопки в заголовке очереди.
     ListAdd,
+    ListFind,
+    ListSort,
+    ListMix,
+    /// Вернуть прежнюю очередь.
+    Queue,
     ListSave,
     /// Показать очередь.
     List,
@@ -124,6 +164,21 @@ pub enum SubSrc {
     Inner(usize),
 }
 
+pub mod after;
+mod dark;
+pub mod marks;
+mod hold;
+mod input;
+mod loops;
+mod menu;
+mod panel;
+mod queue;
+mod series;
+mod stats;
+mod tracks;
+mod tune;
+mod view;
+
 /// Строки меню «озвучка и субтитры».
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {
@@ -131,8 +186,14 @@ pub enum Item {
     Audio(usize),
     NoSubs,
     Sub(usize),
+    /// Вторая дорожка субтитров.
+    Sub2(Option<usize>),
+    FindHead,
+    /// Найденная реплика.
+    Cue(usize),
     /// Недавний файл.
     Recent(usize),
+    Mark(usize),
     ListHead,
     /// Файл в очереди.
     File(usize),
@@ -146,14 +207,21 @@ pub enum Item {
 /// Что сейчас показывает меню.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
+    /// Поиск по репликам.
+    Find,
     Tracks,
     /// Короткое меню по правой кнопке.
     Quick,
     Recent,
     /// Очередь: свой плейлист или файлы папки.
     List,
+    /// Поиск в очереди.
+    Files,
     /// Звуковые устройства.
     Sound,
+    Marks,
+    /// То, что нужно изредка.
+    Tools,
 }
 
 /// Команды меню по правой кнопке.
@@ -169,6 +237,23 @@ pub enum Cmd {
     Goto,
     Sound,
     Ab,
+    Find,
+    /// Отметить место, где субтитры идут вовремя, и сохранить поправку в файл.
+    SubMark,
+    SubSave,
+    /// Закладки, вырезка фрагмента и контактный лист.
+    Marks,
+    AddMark,
+    Tools,
+    Cut,
+    /// То же, но точно по отметкам.
+    Exact,
+    Sheet,
+    /// Отметить заставку и титры сериала.
+    Intro,
+    Outro,
+    /// Вернуть прежнюю очередь.
+    Queue,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,6 +271,8 @@ pub enum Drag {
     Seek,
     Volume,
     Pan(f32, f32),
+    /// То же для приближённого видео.
+    Lens(f32, f32),
     /// Строку очереди тянут на другое место.
     Row(usize),
 }
@@ -219,6 +306,13 @@ const T_SOUND: usize = 8;
 const T_LOOK: usize = 9;
 const T_AB: usize = 10;
 const T_SLEEP: usize = 11;
+const T_AWAY: usize = 12;
+const T_LEAVE: usize = 40;
+const T_KEEP: usize = 41;
+const T_SKIP: usize = 13;
+const T_NEXT: usize = 14;
+const T_HOLD: usize = 15;
+const T_SHELL: usize = 16;
 /// За сколько секунд до паузы таймер сна начинает убавлять звук.
 const FADE: f32 = 10.0;
 /// Отличает события звука из отдельного файла от событий видео.
@@ -265,6 +359,8 @@ const JOBS: usize = 2;
 const NEAR_PX: f64 = 4_194_304.0;
 /// Короче трёх минут место не запоминаем и к следующей серии не переходим.
 const LONG: f64 = 180.0;
+/// Видео не приближено.
+const LENS: View = View { k: 1.0, x: 0.0, y: 0.0 };
 pub const TITLE_H: f32 = 40.0;
 pub const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 
@@ -276,6 +372,8 @@ pub struct App {
     pub modal: bool,
 
     pub path: Option<PathBuf>,
+    /// Приметы открытого файла: по ним узнаем его, если диск отключат и подключат.
+    stamp: Option<files::Stamp>,
     pub list: Vec<PathBuf>,
     /// list собрал человек; иначе это просто файлы папки.
     pub own_list: bool,
@@ -323,6 +421,34 @@ pub struct App {
     pub subs: Vec<(Label, SubSrc)>,
     pub sub: Option<usize>,
     pub cues: Lines,
+    /// Картинка с Blu-ray или DVD, что сейчас на экране: место на холсте и сама картинка.
+    pub pic: Option<(usize, Vec<(R, ID2D1Bitmap1)>)>,
+    /// Вторая дорожка, всегда простым текстом сверху.
+    pub sub2: Option<usize>,
+    pub cues2: Lines,
+    pub sub2_text: String,
+    sub2_load: u32,
+    sub2_job: ff::Job,
+    want_sub2: Option<Label>,
+    /// Поиск: что набрали, все реплики и номера подходящих.
+    pub find: String,
+    /// Буква от клавиши, которой открыли поиск: в запрос она не идёт.
+    skip_char: bool,
+    /// Продолжаем после повреждённого места.
+    holed: bool,
+    /// Что ищут в окне настроек.
+    pub hunt: String,
+    pub profile: u8,
+    pub old_queue: bool,
+    hold: Option<hold::Hold>,
+    shell: Option<shell::Shell>,
+    /// Экран показывает HDR; экран, на котором его включили мы.
+    hdr: bool,
+    hdr_turned: Option<crate::screen::Screen>,
+    /// Последняя мультимедийная клавиша: одно нажатие Windows иногда присылает двумя путями.
+    remote_at: Option<(bool, Instant)>,
+    pub said: Vec<(f64, String)>,
+    pub hits: Vec<u32>,
     /// Рисует субтитры ASS; есть, только пока они включены.
     pub painter: Option<Painter>,
     font_job: ff::Job,
@@ -339,8 +465,25 @@ pub struct App {
     quiet: bool,
     /// Период таймера субтитров; ноль, если он не нужен.
     sub_timer: u32,
+    /// Окно свёрнуто.
+    away: bool,
+    /// Перевод кадров ffmpeg в цвета экрана.
+    yuv: Option<Yuv>,
+    /// На сколько ступеней снизили вывод ffmpeg, потому что компьютер не успевал.
+    step: u8,
+    /// Свёрнутое окно уже отдало кэши рисования.
+    rested: bool,
     /// Выбор человека по названию дорожки: действует и для следующей серии.
     want_audio: Option<Label>,
+    /// Нынешний сериал и что для него запомнено.
+    series_key: Option<String>,
+    pub series: series::Series,
+    /// Что можно пропустить, что идёт сейчас и с какого мига, что уже пропустили сами.
+    skips: Vec<series::Skip>,
+    pub skip_now: Option<(series::Skip, Instant)>,
+    skipped: Vec<f64>,
+    skip_timer: bool,
+    pub coming: Option<series::Coming>,
     /// Some(None): субтитры выключил человек.
     want_sub: Option<Option<Label>>,
     pub opts: Opts,
@@ -381,7 +524,26 @@ pub struct App {
     /// Открытое, но ещё не записанное в недавние.
     visited: Vec<PathBuf>,
     /// Сдвиг звука и субтитров в секундах; больше нуля: позже.
+    /// Следующий трек, открытый заранее.
+    coming_up: Option<(PathBuf, Mf)>,
+    /// Приближение видео: во сколько раз и сдвиг в точках экрана.
+    pub lens: View,
+    /// Когда усыпить компьютер или (true) выключить.
+    leaving: Option<(bool, Instant)>,
+    /// Из строки запуска: закрыться в конце, скорость первого файла.
+    close_after: bool,
+    start_rate: Option<usize>,
+    dark: Vec<(f64, f64)>,
+    dark_job: Option<dark::DarkJob>,
+    /// То же для музыки, которую играет FFmpeg.
+    coming_ff: Option<(PathBuf, Ff)>,
+    /// Закладки этого файла: время и имя, и окошко, где имя набирают.
+    pub marks: Vec<(f64, String)>,
+    pub naming: Option<marks::Naming>,
     pub shift: [f64; 2],
+    /// Во сколько раз растянуты субтитры и первое отмеченное место: время субтитров и видео.
+    pub stretch: Option<f64>,
+    pub sub_mark: Option<(f64, f64)>,
     /// Поверх всех окон.
     pub top: bool,
     busy_shot: bool,
@@ -397,6 +559,8 @@ pub struct App {
     queue: Vec<(PathBuf, (u32, u32))>,
     fit: bool,
     pub turns: u8,
+    /// Кадр отражён слева направо.
+    pub mirrored: bool,
     pub view: View,
     pub target: View,
 
@@ -506,6 +670,7 @@ impl App {
             dirty: true,
             modal: false,
             path: None,
+            stamp: None,
             list: vec![],
             own_list: false,
             burst: Instant::now(),
@@ -539,6 +704,26 @@ impl App {
             subs: vec![],
             sub: None,
             cues: Lines::default(),
+            pic: None,
+            sub2: None,
+            cues2: Lines::default(),
+            sub2_text: String::new(),
+            sub2_load: 0,
+            sub2_job: ff::Job::default(),
+            want_sub2: None,
+            find: String::new(),
+            skip_char: false,
+            holed: false,
+            hdr: false,
+            hdr_turned: None,
+            hunt: String::new(),
+            profile: cfg.profile,
+            old_queue: false,
+            hold: None,
+            shell: None,
+            remote_at: None,
+            said: vec![],
+            hits: vec![],
             painter: None,
             font_job: ff::Job::default(),
             look: Look::default(),
@@ -551,7 +736,18 @@ impl App {
             sub_load: 0,
             quiet: false,
             sub_timer: 0,
+            away: false,
+            yuv: None,
+            step: 0,
+            rested: false,
             want_audio: None,
+            series_key: None,
+            series: Default::default(),
+            skips: vec![],
+            skip_now: None,
+            skipped: vec![],
+            skip_timer: false,
+            coming: None,
             want_sub: None,
             opts: cfg.opts,
             keys: cfg.keys,
@@ -576,7 +772,19 @@ impl App {
             menu_at: None,
             recent: vec![],
             visited: vec![],
+            coming_up: None,
+            coming_ff: None,
+            lens: LENS,
+            leaving: None,
+            close_after: false,
+            start_rate: None,
+            dark: vec![],
+            dark_job: None,
+            marks: vec![],
+            naming: None,
             shift: [0.0; 2],
+            stretch: None,
+            sub_mark: None,
             top: false,
             busy_shot: false,
             scroll: 0,
@@ -589,6 +797,7 @@ impl App {
             queue: vec![],
             fit: true,
             turns: 0,
+            mirrored: false,
             view: v,
             target: v,
             tags: Tags::default(),
@@ -638,6 +847,7 @@ impl App {
         self.engine = Engine::None;
         self.ext = None;
         self.frame = None;
+        self.yuv = None;
         self.ready = false;
         self.ended = false;
         self.has_video = false;
@@ -649,10 +859,15 @@ impl App {
         self.remember_place();
         self.sub_job.cancel();
         self.sub_load += 1;
+        self.set_sub2(None);
+        self.pic = None;
+        (self.said, self.hits) = (vec![], vec![]);
+        self.menu &= self.page != Page::Find;
         self.cues = Lines::default();
         self.drop_fonts();
         self.drop_look();
-        self.ask = None;
+        self.leave_hdr();
+        (self.ask, self.naming) = (None, None);
         // Очередь остаётся открытой: в ней видно, что заиграло.
         self.menu &= self.page == Page::List;
         self.drop_engine();
@@ -746,21 +961,24 @@ impl App {
         let v = std::mem::take(&mut self.visited);
         if !v.is_empty() && self.opts[set::RECENT] == 1 {
             files::add_recent(&v);
+            shell::update_jumps();
         }
     }
 
     pub fn load_recent(&mut self) {
         self.note_visited();
         self.recent = if self.opts[set::RECENT] == 1 { files::recent() } else { vec![] };
+        self.old_queue = self.opts[set::RECENT] == 1 && files::has_queue();
         self.dirty = true;
     }
 
     fn open_recent(&mut self, n: usize) {
         let Some((p, _)) = self.recent.get(n).cloned() else { return };
-        if p.is_file() {
-            return self.open(&p);
+        match files::trouble(&p) {
+            Some(t) if t.away => return self.say(&t.why),
+            _ if files::there(&p) => return self.open(&p),
+            _ => {}
         }
-        // Диск могли отключить, но чаще файла просто больше нет.
         files::drop_recent(&p);
         self.load_recent();
         self.say(&trf("gone", &[&p.file_name().unwrap_or_default().to_string_lossy()]));
@@ -772,7 +990,7 @@ impl App {
             return self.say(tr("recent_off"));
         }
         self.load_recent();
-        let last = self.recent.iter().map(|r| &r.0).find(|p| Some(*p) != self.path.as_ref() && p.is_file()).cloned();
+        let last = self.recent.iter().map(|r| &r.0).find(|p| Some(*p) != self.path.as_ref() && files::there(p)).cloned();
         match last {
             Some(p) => self.open(&p),
             None => self.say(tr("recent_none")),
@@ -846,6 +1064,7 @@ impl App {
         let (v, full) = files::gather(v, &[]);
         let Some(first) = v.first().cloned() else { return self.say(tr("no_media_here")) };
         let n = v.len();
+        self.keep_queue();
         (self.list, self.own_list) = (v, true);
         self.open(&first);
         self.say(&trf(if full { "queued_full" } else { "queued" }, &[&n]));
@@ -874,6 +1093,11 @@ impl App {
             if self.path.as_ref() == Some(&gone) {
                 let next = self.list[n.min(self.list.len() - 1)].clone();
                 self.visit(&next, false);
+            }
+            if self.page == Page::Files {
+                let at = self.scroll;
+                self.search_list();
+                self.scroll = at;
             }
             let max = self.items().len().saturating_sub(self.rows_fit());
             self.scroll = self.scroll.min(max);
@@ -991,7 +1215,8 @@ impl App {
     /// chosen: файл выбрал человек, а не листание или переход к следующему.
     fn visit(&mut self, p: &Path, chosen: bool) {
         let mut p = p.to_path_buf();
-        if p.is_dir() {
+        // Файл знакомого вида папкой не бывает: диск лишний раз не спрашиваем.
+        if files::kind(&p).is_none() && files::is_folder(&p) {
             match files::siblings(&p.join("_")).into_iter().next() {
                 Some(f) => p = f,
                 None => return self.say(tr("folder_none")),
@@ -1009,6 +1234,12 @@ impl App {
             return self.set_sub(Some(n));
         }
         self.stop();
+        if self.coming_up.as_ref().is_some_and(|c| c.0 != p) {
+            self.coming_up = None;
+        }
+        if self.coming_ff.as_ref().is_some_and(|c| c.0 != p) {
+            self.coming_ff = None;
+        }
         self.watch = Watch::default();
         self.id += 1;
         // Когда всё открылось и успокоилось, отдаём лишнее системе.
@@ -1017,14 +1248,31 @@ impl App {
         self.audios.clear();
         self.subs.clear();
         (self.area, self.looking) = (None, false);
-        self.error = None;
+        (self.lens, self.dark, self.dark_job, self.leaving) = (LENS, vec![], None, None);
+        (self.turns, self.mirrored) = (0, false);
+        (self.error, self.holed) = (None, false);
         if self.path.as_ref() != Some(&p) {
             self.ab = None;
+            self.stamp = None;
         }
         // Сдвиг обычно свой у каждого файла, но у серий одного сериала одинаковый.
         if !self.path.as_ref().is_some_and(|old| *old == p || files::is_next_episode(old, &p)) {
-            self.shift = [0.0; 2];
+            (self.shift, self.stretch) = ([0.0; 2], None);
         }
+        self.sub_mark = None;
+        self.marks = if files::kind(&p) == Some(Kind::Image) { vec![] } else { files::marks(&p) };
+        if let Some(h) = self.hold.take() {
+            self.rate = h.rate();
+        }
+        if !self.list.contains(&p) {
+            self.keep_queue();
+        }
+        self.recall_series(&p);
+        if let Some(r) = self.start_rate.take() {
+            self.rate = r;
+        }
+        // Место в фильме и очередь пишем и по ходу дела: сбой не должен их унести.
+        unsafe { SetTimer(Some(self.hwnd), T_KEEP, 60000, None) };
         self.path = Some(p.clone());
         let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         self.acts.push(Act::Title(format!("{name} — Blik")));
@@ -1034,6 +1282,8 @@ impl App {
             self.spawn(move || Msg::List { list: files::siblings(&of), of });
         }
         self.kind = files::kind(&p).unwrap_or(Kind::Video);
+        let (id, q) = (self.id, p.clone());
+        self.spawn(move || Msg::Stamp { id, stamp: files::stamp(&q) });
         // Листание фото и треки альбома список не забивают, а серии нужны.
         if chosen || self.kind == Kind::Video {
             self.visited.retain(|v| *v != p);
@@ -1065,6 +1315,8 @@ impl App {
         self.arm_ab();
         self.tags = Tags::default();
         self.art = None;
+        fx::fresh();
+        self.refx();
         let id = self.id;
         let audio = self.kind == Kind::Audio;
         if audio {
@@ -1077,12 +1329,41 @@ impl App {
             return self.fallback();
         }
         (self.device_now, self.device_turns) = (sound::mine_id(), 0);
+        if let Some((q, m)) = self.coming_up.take()
+            && q == p
+            && m.id == id
+            && m.going()
+        {
+            // Трек уже звучит: только показываем его.
+            m.set_volume(self.gain());
+            m.play();
+            self.engine = Engine::Mf(m);
+            return self.mf_event(id, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0);
+        }
+        if let Some((q, mut f)) = self.coming_ff.take()
+            && q == p
+            && f.id == id
+            && f.going()
+        {
+            let i = f.info.clone();
+            f.set_volume(self.gain());
+            self.by_ff = id;
+            self.opened[1].1 += 1;
+            self.has_video = false;
+            return self.ff_open(f, i);
+        }
+        self.open_mf(p, true);
+    }
+
+    /// own: своим движком; если он не справится, повторим готовым.
+    fn open_mf(&mut self, p: PathBuf, own: bool) {
+        let (id, audio, show) = (self.id, self.kind == Kind::Audio, self.show_now());
         let r = (|| {
             if self.ctx.is_none() {
                 let early = self.early.take().and_then(|j| j.join().ok());
                 self.ctx = Some(early.map_or_else(Ctx::new, |c| c.0)?);
             }
-            Mf::open(self.ctx.as_mut().unwrap(), &self.g.d3d, self.hwnd, WM_MF, id, &p, audio, self.shift[0], self.device_now.as_deref())
+            Mf::open(self.ctx.as_mut().unwrap(), &self.g.d3d, self.hwnd, WM_MF, id, &p, own, audio, self.shift[0], self.device_now.as_deref(), self.opts[set::QUALITY] == set::ECO, show)
         })();
         match r {
             Ok(m) => {
@@ -1091,6 +1372,7 @@ impl App {
                 m.play();
                 self.engine = Engine::Mf(m);
             }
+            Err(_) if own => self.open_mf(p, false),
             Err(_) => self.fallback(),
         }
     }
@@ -1099,8 +1381,8 @@ impl App {
     fn fallback(&mut self) {
         self.keep_place();
         self.drop_engine();
-        if !self.path.as_ref().is_some_and(|p| p.is_file()) {
-            return self.fail(tr("e_missing"));
+        if let Some(t) = self.path.as_ref().and_then(|p| files::trouble(p)) {
+            return self.fail_with(t);
         }
         if !ff::available() {
             return self.fail(tr("e_format"));
@@ -1111,6 +1393,98 @@ impl App {
     fn probe(&mut self) {
         let (id, p) = (self.id, self.path.clone().unwrap());
         self.spawn(move || Msg::Probe { id, info: ff::probe(&p) });
+    }
+
+    /// Файл не открылся: называем причину точнее, если она видна.
+    fn fail_file(&mut self, id: &'static str) {
+        let Some(p) = self.path.clone() else { return };
+        let odd = id == "e_image" && !files::plain_photo(&p) && !ff::available();
+        match files::trouble(&p) {
+            Some(t) => self.fail_with(t),
+            None => self.fail(tr(if odd { "e_image_ff" } else { id })),
+        }
+    }
+
+    fn fail_with(&mut self, t: files::Trouble) {
+        if t.away && self.back.as_ref().is_none_or(|b| Some(&b.0) != self.path.as_ref()) {
+            // Диск отключили, пока файл открывался: ждём его, как и оборванный.
+            self.back = self.path.clone().map(|p| (p, 0.0, true));
+        }
+        self.fail(&t.why);
+    }
+
+    /// Файл кончился раньше времени, потому что его больше не прочесть: отключили диск или сеть.
+    /// Говорим причину и запоминаем место, а не переходим к следующему.
+    fn torn(&mut self) -> bool {
+        let (t, d) = (self.pos(), self.duration());
+        if d > 0.0 && d - t < (d * 0.01).max(2.0) {
+            return false;
+        }
+        let Some(t) = self.path.as_ref().and_then(|p| files::trouble(p)) else { return false };
+        self.keep_place();
+        if self.back.is_none() {
+            self.back = self.path.clone().map(|p| (p, 0.0, true));
+        }
+        self.drop_engine();
+        self.fail(&t.why);
+        true
+    }
+
+    /// Файл оборвался на середине и ждёт, пока его снова можно будет прочесть.
+    fn cut_off(&self) -> bool {
+        self.error.is_some() && self.back.as_ref().is_some_and(|b| Some(&b.0) == self.path.as_ref())
+    }
+
+    /// Продолжает оборванный файл с того же места.
+    fn retry(&mut self) {
+        let Some(p) = self.path.clone() else { return };
+        let q = p.clone();
+        let now = files::quick(files::WAIT, move || files::stamp(&q)).flatten();
+        if let Some(b) = self.back.as_mut().filter(|_| now.is_some() && now != self.stamp && self.stamp.is_some()) {
+            // На этом пути уже другой файл: прежнее место к нему не относится.
+            b.1 = -1.0;
+        }
+        self.visit(&p, false);
+    }
+
+    /// Подключили диск: если ждали его, играем дальше. Но только тот же файл: у другого диска
+    /// может оказаться та же буква, а на нём чужое видео с тем же именем.
+    pub fn drive_came(&mut self) {
+        let (true, Some(p), id, old) = (self.cut_off(), self.path.clone(), self.id, self.stamp) else { return };
+        self.spawn(move || {
+            // Сообщение приходит чуть раньше, чем с диска можно читать.
+            let now = (0..10).find_map(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                files::stamp(&p)
+            });
+            // Приметы не успели узнать: файл не начинали, решит человек.
+            Msg::Back { id: if now.is_some() && old.is_some() { id } else { 0 }, same: now == old }
+        });
+    }
+
+    /// Windows бросила файл на повреждённом месте; FFmpeg такие места обычно проходит.
+    /// true: он продолжит.
+    fn pass_hole(&mut self) -> bool {
+        let Engine::Mf(m) = &self.engine else { return false };
+        let (t, d) = (self.pos(), self.duration());
+        if !m.has_video() || self.by_ff == self.id || self.ab.is_some() || d - t < (d * 0.01).max(2.0) || !ff::available() {
+            return false;
+        }
+        self.drop_engine();
+        self.back = self.path.clone().map(|p| (p, t + 0.2, true));
+        self.holed = true;
+        self.probe();
+        true
+    }
+
+    /// Компьютер засыпает.
+    pub fn doze(&mut self) {
+        if self.playing && self.is_media() && !self.anim {
+            self.toggle();
+        }
+        self.remember_place();
     }
 
     fn fail(&mut self, s: &str) {
@@ -1159,7 +1533,7 @@ impl App {
             let r = std::fs::read(&p).ok().and_then(|b| self.g.svg(&b, side).ok());
             match r {
                 Some((bmp, w, h)) => self.set_photo(Photo { path: p, bmp, size: (w as f32, h as f32), orient: 1, full: true, gif: None }),
-                None => self.fail(tr("e_svg")),
+                None => self.fail_file("e_svg"),
             }
         } else if let Some(i) = self.cache.iter().position(|c| c.0 == p) {
             let (_, img) = self.cache.remove(i);
@@ -1201,7 +1575,7 @@ impl App {
 
     fn set_photo(&mut self, p: Photo) {
         self.photo = Some(p);
-        self.turns = 0;
+        (self.turns, self.mirrored) = (0, false);
         self.fit = true;
         self.view = self.fit_view();
         self.target = self.view;
@@ -1258,7 +1632,7 @@ impl App {
                             }
                         }
                         None if current && self.loading_full => self.loading_full = false,
-                        None if current => self.fail(tr("e_image")),
+                        None if current => self.fail_file("e_image"),
                         None => {}
                     }
                     self.pump();
@@ -1280,10 +1654,25 @@ impl App {
                         }
                         let at = self.place();
                         self.start_ff(i, at.unwrap_or(0.0));
-                        self.say_place(at);
+                        if std::mem::take(&mut self.holed) {
+                            self.say(tr("hole"));
+                        } else {
+                            self.say_place(at);
+                        }
                     }
-                    None => self.fail(tr("e_open")),
+                    None => self.fail_file("e_open"),
                 },
+                Msg::Ahead { id, path, info: Some(i) } if id == self.id && !i.video && i.audio && !self.looped => {
+                    if let Engine::Ff(f) = &self.engine
+                        && !f.ended
+                    {
+                        self.coming_ff = f.follow(id + 1, &path, i).map(|f| (path, f));
+                    }
+                }
+                Msg::Dark { id, list } if id == self.id => {
+                    self.dark = list;
+                    self.arm_skip();
+                }
                 Msg::Bars { id, area } if id == self.id => {
                     self.area = Some(area);
                     self.layout_video();
@@ -1295,6 +1684,21 @@ impl App {
                 Msg::Shot { ok } => {
                     self.busy_shot = false;
                     self.say(if ok { tr("shot_ok") } else { tr("shot_bad") });
+                }
+                Msg::Part { done } => self.part_saved(done),
+                Msg::Exact { done } => self.exact_saved(done),
+                Msg::SubSaved { id, to } => self.sub_saved(id, to),
+                Msg::Stamp { id, stamp } if id == self.id && stamp.is_some() => {
+                    self.stamp = stamp;
+                    self.update_stats();
+                }
+                Msg::Back { id, same } if id == self.id && self.cut_off() => {
+                    if same {
+                        self.retry();
+                    } else {
+                        self.error = Some(tr("e_other").into());
+                        self.dirty = true;
+                    }
                 }
                 Msg::Info { id, info } if id == self.id => {
                     self.info = self.info.take().or(info);
@@ -1339,12 +1743,24 @@ impl App {
                         self.say(&s.unwrap_or_default());
                     }
                 }
+                Msg::Subs { load, cues, done } if load == self.sub2_load | SECOND => {
+                    if !cues.is_empty() {
+                        self.cues2 = cues;
+                        self.dirty = true;
+                        self.tick();
+                    } else if done {
+                        self.sub2 = None;
+                        self.say(tr("e_sub"));
+                    }
+                }
                 Msg::Tags { id, tags } if id == self.id => {
                     if let Some((w, h, px)) = &tags.art {
                         let small = files::tiny(*w, *h, px);
                         self.art = self.g.bitmap(*w, *h, px).ok().zip(self.g.bitmap(12, 12, &small).ok());
                     }
                     self.tags = Tags { art: None, ..tags };
+                    self.refx();
+                    self.arm_shell();
                     self.dirty = true;
                 }
                 _ => {}
@@ -1352,7 +1768,116 @@ impl App {
         }
     }
 
-    fn start_ff(&mut self, i: ff::Info, at: f64) {
+    /// Подбирает размер и частоту вывода ffmpeg.
+    fn fit_ff(&mut self, i: &mut ff::Info) {
+        let mut m = MONITORINFOEXW::default();
+        m.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut d = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        unsafe {
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut m as *mut _ as _);
+            let _ = EnumDisplaySettingsW(PCWSTR(m.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut d);
+        }
+        let (w, h) = (d.dmPelsWidth, d.dmPelsHeight);
+        i.set_fields(self.opts[set::FIELDS]);
+        match (self.opts[set::QUALITY], self.step) {
+            (set::ORIGINAL, _) => i.limit(ff::ALL, 240.0),
+            // Больше, чем показывает экран, готовить незачем.
+            (1, 0) => i.limit((w.max(h).max(1920), w.min(h).max(1080)), d.dmDisplayFrequency.clamp(60, 240) as f64),
+            (1, 1) => i.limit((1920, 1080), 60.0),
+            _ => i.limit((1280, 720), 30.0),
+        }
+        self.yuv = None;
+        let look = Tune::new(&self.opts);
+        if i.yuv || !look.plain() && !self.anim {
+            self.yuv = Yuv::new(&self.g, i.w, i.h, i.yuv, i.hd, i.tone, look).ok();
+            i.yuv &= self.yuv.is_some();
+        }
+    }
+
+    /// Передаёт движкам настройки звука.
+    fn refx(&self) {
+        let o = &self.opts;
+        sound::set_alone(o[set::ALONE] == 1);
+        fx::put(fx::Set {
+            eq: set::curve(o).map(set::eq_db),
+            even: o[set::EVEN] == 1,
+            gain: self.tags.gain,
+            night: o[set::NIGHT] == 1,
+            voice: o[set::VOICE],
+            ways: [fx::Ways::Stereo, fx::Ways::Left, fx::Ways::Right, fx::Ways::Mono, fx::Ways::Swap][o[set::WAYS] as usize],
+        });
+    }
+
+    fn show_now(&self) -> Show {
+        Show { tune: Tune::new(&self.opts), scale: self.opts[set::SCALE], fields: self.opts[set::FIELDS], hdr: self.hdr }
+    }
+
+    /// Показывает ли экран HDR: спрашиваем, только когда идёт такое видео.
+    pub fn check_hdr(&mut self) {
+        let want = self.opts[set::HDR];
+        let film = want > 0 && self.has_video && matches!(&self.engine, Engine::Mf(m) if m.is_hdr());
+        let mut on = false;
+        if film && let Some(s) = crate::screen::of(self.hwnd) {
+            on = s.on;
+            if want == 2 && s.able && !s.on && self.hdr_turned.is_none() && s.turn(true) {
+                // Windows переключает экран не сразу и сообщит об этом сама.
+                self.hdr_turned = Some(s);
+            }
+        }
+        if on != self.hdr {
+            self.hdr = on;
+            self.relook();
+        }
+    }
+
+    /// Возвращает экрану прежний режим, если меняли его сами.
+    pub fn leave_hdr(&mut self) {
+        if let Some(s) = self.hdr_turned.take() {
+            s.turn(false);
+        }
+        self.hdr = false;
+    }
+
+    /// Новая яркость, цвет или резкость.
+    fn relook(&mut self) {
+        let show = self.show_now();
+        let look = show.tune;
+        match &mut self.engine {
+            Engine::Mf(m) => m.set_look(Show { tune: look, ..show }),
+            Engine::Ff(f) if f.info.video && !self.anim => {
+                if let Some(y) = self.yuv.as_ref().filter(|y| y.is_fine()) {
+                    y.look.set(look);
+                    y.again();
+                } else if !look.plain() && let Ok(y) = Yuv::new(&self.g, f.info.w, f.info.h, f.info.yuv, f.info.hd, f.info.tone, look) {
+                    self.yuv = Some(y);
+                    if f.paused() {
+                        f.seek(f.pos());
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Те же место и файл, но с другими размером и частотой. false: они не изменились.
+    fn refit_ff(&mut self) -> bool {
+        let Engine::Ff(f) = &self.engine else { return false };
+        if !f.info.video {
+            return false;
+        }
+        let (old, mut i) = (f.info.clone(), f.info.clone());
+        self.fit_ff(&mut i);
+        let new = (old.w, old.h, old.fps) != (i.w, i.h, i.fps);
+        if new && let Engine::Ff(f) = &mut self.engine {
+            f.change(i);
+            // Прежний кадр остаётся на экране, пока готовится новый.
+            self.update_stats();
+        }
+        new
+    }
+
+    fn start_ff(&mut self, mut i: ff::Info, at: f64) {
         // Сюда можно попасть и поверх «немого» видео Media Foundation.
         self.drop_engine();
         if !self.anim && self.by_ff != self.id {
@@ -1366,10 +1891,18 @@ impl App {
         let p = self.path.clone().unwrap();
         self.playing |= self.anim;
         let info = i.clone();
+        self.step = 0;
+        if i.video {
+            self.fit_ff(&mut i);
+        }
         let mut f = Ff::open(self.hwnd, WM_FF, self.id, &p, i, self.gain(), SPEEDS[self.rate], self.audio, self.sound_file(), self.shift[0], at);
         if !self.playing {
             f.pause();
         }
+        self.ff_open(f, info);
+    }
+
+    fn ff_open(&mut self, f: Ff, info: ff::Info) {
         self.engine = Engine::Ff(f);
         self.ready = true;
         self.look_for_bars();
@@ -1384,6 +1917,16 @@ impl App {
     pub fn mf_event(&mut self, id: u32, ev: i32) {
         let Engine::Mf(m) = &mut self.engine else { return };
         if m.id != id {
+            if let Some((_, n)) = self.coming_up.as_mut().filter(|n| n.1.id == id) {
+                let ok = match MF_MEDIA_ENGINE_EVENT(ev) {
+                    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => n.follow(m),
+                    MF_MEDIA_ENGINE_EVENT_ERROR => false,
+                    _ => true,
+                };
+                if !ok {
+                    self.coming_up = None;
+                }
+            }
             return;
         }
         let ev = MF_MEDIA_ENGINE_EVENT(ev);
@@ -1394,13 +1937,32 @@ impl App {
             self.rolling = false;
         }
         if ev == MF_MEDIA_ENGINE_EVENT_ERROR {
+            if m.is_own() {
+                self.keep_place();
+                self.drop_engine();
+                let Some(p) = self.path.clone() else { return };
+                return match files::trouble(&p) {
+                    Some(t) => self.fail_with(t),
+                    None => self.open_mf(p, false),
+                };
+            }
             return self.fallback();
+        } else if ev.0 == crate::own::EV_SOUND {
+            m.resume_sound();
+            if sound::news() {
+                self.say(tr("dev_bad"));
+            }
+        } else if ev.0 == crate::own::EV_SOON {
+            return self.ready_next();
+        } else if ev.0 == crate::own::EV_BUSY {
+            self.say(tr("dev_busy"));
         } else if ev == MF_MEDIA_ENGINE_EVENT_RESOURCELOST {
             // Видеокарта перезапустилась, например после сна.
             return self.recover();
         } else if ev == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA {
             m.on_metadata();
             let (video, audio) = (m.has_video(), m.has_audio());
+            let dumb = video && m.is_dumb() && !ff::available();
             self.ready = true;
             self.has_video = video;
             self.look_for_bars();
@@ -1412,6 +1974,9 @@ impl App {
             if let Some(t) = at {
                 self.seek(t, false);
                 self.say_place(at);
+            }
+            if dumb {
+                self.say(tr("no_sound_ff"));
             }
             if !self.playing && let Engine::Mf(m) = &mut self.engine {
                 m.pause();
@@ -1428,6 +1993,7 @@ impl App {
                 self.kind = Kind::Audio;
             }
             self.attach();
+            self.check_hdr();
             self.ask_info();
             self.keep_awake();
         } else if ev == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE || ev == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY {
@@ -1441,6 +2007,14 @@ impl App {
                 self.cue_sound();
             }
         } else if ev == MF_MEDIA_ENGINE_EVENT_ENDED {
+            // Успели перемотать, пока шло это сообщение: конец уже не настоящий.
+            if !m.over() {
+                self.rolling = true;
+                return;
+            }
+            if self.torn() || self.pass_hole() {
+                return;
+            }
             self.on_end();
         }
         self.sync_sound();
@@ -1449,6 +2023,9 @@ impl App {
     }
 
     pub fn ff_event(&mut self, id: u32, ev: usize) {
+        if ev == ff::EV_BUSY {
+            return self.say(tr("dev_busy"));
+        }
         if ev == ff::EV_SOUND && sound::news() {
             self.say(tr("dev_bad"));
         }
@@ -1464,19 +2041,46 @@ impl App {
         }
         if ev == ff::EV_FRAME {
             let (w, h) = (f.info.w, f.info.h);
-            let (g, frame) = (&self.g, &mut self.frame);
+            let (g, yuv, frame) = (&self.g, &self.yuv, &mut self.frame);
             f.with_frame(|px| match frame {
-                Some(b) => unsafe {
+                _ if let Some(y) = yuv => {
+                    if y.put(px) {
+                        *frame = Some(y.bmp.clone());
+                    }
+                }
+                Some(b) if unsafe { b.GetPixelSize() } == (D2D_SIZE_U { width: w, height: h }) => unsafe {
                     let _ = b.CopyFromMemory(None, px.as_ptr() as _, w * 4);
                 },
-                None => *frame = g.bitmap(w, h, px).ok(),
+                _ => *frame = g.bitmap(w, h, px).ok(),
             });
+            if !self.playing && f.missed() {
+                self.step(-1.0);
+            }
         } else if ev == ff::EV_SOUND {
             if !f.ended {
                 f.seek(f.pos());
             }
+        } else if ev == ff::EV_SOON {
+            return self.ready_next();
+        } else if ev == ff::EV_SLOW {
+            // Сначала пробуем видеокарту, потом уменьшаем вывод. «Оригинал» уменьшать нельзя.
+            if f.speed_up() {
+                f.seek(f.pos());
+            } else if self.opts[set::QUALITY] == 1 {
+                while self.step < 2 {
+                    self.step += 1;
+                    if self.refit_ff() {
+                        break;
+                    }
+                }
+            }
         } else {
-            f.ended = true;
+            if self.torn() {
+                return;
+            }
+            if let Engine::Ff(f) = &mut self.engine {
+                f.ended = true;
+            }
             self.on_end();
         }
         self.dirty = true;
@@ -1484,6 +2088,10 @@ impl App {
 
     fn on_end(&mut self) {
         self.ended = true;
+        if self.looped || self.sleep == set::SLEEP_END || self.ab_in {
+            // Передумали в последние секунды: заготовленный трек уже не нужен.
+            (self.coming_up, self.coming_ff) = (None, None);
+        }
         if self.sleep == set::SLEEP_END && !self.anim {
             self.sleep = 0;
             self.rest();
@@ -1493,27 +2101,56 @@ impl App {
             self.play();
         } else if self.looped || self.anim {
             self.play();
-        } else if self.own_list
-            && let Some(i) = self.list.iter().position(|p| Some(p) == self.path.as_ref())
-            && let Some(n) = self.list[i + 1..].iter().find(|p| files::kind(p) != Some(Kind::Image) && p.is_file()).cloned()
-        {
-            self.visit(&n, false);
-        } else if self.kind == Kind::Audio
-            && let Some(i) = self.list.iter().position(|p| Some(p) == self.path.as_ref())
-            && let Some(n) = self.list[i + 1..].iter().find(|p| files::kind(p) == Some(Kind::Audio)).cloned()
-        {
+        } else if let Some(n) = self.following() {
             self.visit(&n, false);
         } else if self.kind == Kind::Video
-            && self.opts[set::NEXT] == 1
+            && self.opts[set::NEXT] > 0
             && self.duration() >= LONG
-            && let (Some(cur), Some(n)) = (self.path.clone(), self.next_video())
-            && files::is_next_episode(&cur, &n)
+            && let Some(n) = self.next_episode()
         {
-            self.open(&n);
-            self.say(tr("next_ep"));
-        } else {
+            self.await_next(n);
+        } else if !self.all_over() {
             self.rest();
         }
+    }
+
+    /// Что заиграет само, когда этот файл кончится.
+    fn following(&self) -> Option<PathBuf> {
+        let i = self.list.iter().position(|p| Some(p) == self.path.as_ref())?;
+        let mut rest = self.list[i + 1..].iter();
+        if self.own_list {
+            let v: Vec<PathBuf> = rest.filter(|p| files::kind(p) != Some(Kind::Image)).cloned().collect();
+            files::quick(files::WAIT * 2, move || v.into_iter().find(|p| p.is_file())).flatten()
+        } else if self.kind == Kind::Audio {
+            rest.find(|p| files::kind(p) == Some(Kind::Audio)).cloned()
+        } else {
+            None
+        }
+    }
+
+    /// Музыка скоро кончится: открывает следующий трек, чтобы между ними не было паузы.
+    fn ready_next(&mut self) {
+        (self.coming_up, self.coming_ff) = (None, None);
+        if self.kind != Kind::Audio || self.has_video || self.looped || self.ab.is_some() || self.sleep == set::SLEEP_END {
+            return;
+        }
+        let Some(n) = self.following().filter(|p| files::kind(p) == Some(Kind::Audio)) else { return };
+        if matches!(self.engine, Engine::Ff(_)) {
+            // Другой вид музыки может играть и сам, без FFmpeg.
+            if self.path.as_ref().is_some_and(|p| p.extension() == n.extension()) {
+                let id = self.id;
+                self.spawn(move || Msg::Ahead { id, info: ff::probe(&n), path: n });
+            }
+            return;
+        }
+        let ext = n.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "dts" | "dtshd" | "thd") {
+            return;
+        }
+        let show = self.show_now();
+        let Some(ctx) = self.ctx.as_mut() else { return };
+        let m = Mf::open(ctx, &self.g.d3d, self.hwnd, WM_MF, self.id + 1, &n, true, true, 0.0, None, false, show);
+        self.coming_up = m.ok().map(|m| (n, m));
     }
 
     /// Файл доиграл, дальше ничего нет.
@@ -1521,130 +2158,6 @@ impl App {
         self.playing = false;
         self.moved = Instant::now();
         self.keep_awake();
-    }
-
-    // ---------- повтор фрагмента и таймер сна ----------
-
-    /// Перематывает сама программа: кнопки ради этого не показываем.
-    fn jump(&mut self, t: f64) {
-        let moved = self.moved;
-        self.seek(t, false);
-        self.moved = moved;
-    }
-
-    /// Первый раз отмечает начало фрагмента, второй конец, третий выключает повтор.
-    fn mark_ab(&mut self) {
-        if !self.ready || self.duration() <= 0.0 {
-            return;
-        }
-        let t = self.pos();
-        match self.ab {
-            None => {
-                self.ab = Some((t, None));
-                self.say(&self.with_keys(&trf("ab_a", &[&files::time(t)])));
-            }
-            Some((a, None)) if (t - a).abs() < 0.5 => self.say(tr("ab_short")),
-            Some((a, None)) => {
-                let (a, b) = (a.min(t), a.max(t));
-                self.ab = Some((a, Some(b)));
-                self.jump(a);
-                self.say(&self.with_keys(&trf("ab_on", &[&files::time(a), &files::time(b)])));
-            }
-            Some(_) => {
-                self.ab = None;
-                self.say(tr("ab_off"));
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// Просыпаемся к концу фрагмента, но не реже четырёх раз в секунду: могут перемотать.
-    /// Таймер нужен, только пока видео идёт к концу фрагмента. Дальше этого места он
-    /// просыпался бы зря; когда вернутся назад, его снова заведёт seek.
-    fn arm_ab(&self) {
-        if let Some((_, Some(b))) = self.ab.filter(|_| self.playing && self.ab_in) {
-            let left = if self.seek_to.is_some() || !self.ready { 0.05 } else { (b - self.pos()) / SPEEDS[self.rate] };
-            unsafe { SetTimer(Some(self.hwnd), T_AB, (left * 1000.0).clamp(10.0, 250.0) as u32, None) };
-        }
-    }
-
-    fn check_ab(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), T_AB);
-        }
-        let Some((a, Some(b))) = self.ab.filter(|_| self.playing && self.ab_in) else { return };
-        if self.ready
-            && self.seek_to.is_none()
-            && self.pos() >= b
-        {
-            return self.jump(a);
-        }
-        self.arm_ab();
-    }
-
-    fn set_sleep(&mut self, n: usize) {
-        self.sleep = n;
-        self.sleep_at = set::SLEEP_MIN.get(n.wrapping_sub(1)).map(|m| Instant::now() + Duration::from_secs(m * 60));
-        self.fade_to(1.0);
-        self.arm_sleep();
-        let s = match n {
-            0 => tr("sl_off").into(),
-            set::SLEEP_END => tr("sl_end").into(),
-            _ => trf("sl_on", &[&self.adjust_text(set::SLEEP)]),
-        };
-        self.say(&s);
-    }
-
-    /// Сколько минут осталось до паузы.
-    pub fn sleep_left(&self) -> Option<u64> {
-        self.sleep_at.map(|at| at.saturating_duration_since(Instant::now()).as_secs_f32()).map(|s| (s / 60.0).ceil() as u64)
-    }
-
-    fn fade_to(&mut self, k: f32) {
-        if k != self.fade {
-            self.fade = k;
-            self.push_volume();
-        }
-    }
-
-    fn arm_sleep(&self) {
-        unsafe {
-            if let Some(at) = self.sleep_at {
-                let left = at.saturating_duration_since(Instant::now()).as_secs_f32();
-                SetTimer(Some(self.hwnd), T_SLEEP, ((left - FADE) * 1000.0).max(150.0) as u32, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), T_SLEEP);
-            }
-        }
-    }
-
-    fn check_sleep(&mut self) {
-        let Some(at) = self.sleep_at else { return self.arm_sleep() };
-        let left = at.saturating_duration_since(Instant::now()).as_secs_f32();
-        if left > 0.0 {
-            if left < FADE && self.fade == 1.0 && self.playing {
-                self.say(&self.with_keys(tr("sl_soon")));
-            }
-            self.fade_to((left / FADE).min(1.0));
-            return self.arm_sleep();
-        }
-        (self.sleep, self.sleep_at) = (0, None);
-        self.arm_sleep();
-        if self.playing && self.is_media() {
-            // Громкость вернёт play(): остаток звука в буфере не должен грянуть.
-            let moved = self.moved;
-            self.toggle();
-            self.moved = moved;
-            self.remember_place();
-            self.say(tr("sl_done"));
-        } else {
-            self.fade_to(1.0);
-        }
-    }
-
-    fn next_video(&self) -> Option<PathBuf> {
-        let i = self.list.iter().position(|p| Some(p) == self.path.as_ref())?;
-        self.list[i + 1..].iter().find(|p| files::kind(p) == Some(Kind::Video)).cloned()
     }
 
     // ---------- место в фильме ----------
@@ -1664,7 +2177,9 @@ impl App {
             && self.path.as_ref() == Some(&p)
         {
             self.playing &= on;
-            return Some(t);
+            if t != 0.0 {
+                return Some(t).filter(|t| *t > 0.0);
+            }
         }
         if self.kind == Kind::Video && self.opts[set::RESUME] == 1 { files::resume_at(self.path.as_ref()?) } else { None }
     }
@@ -1683,1116 +2198,6 @@ impl App {
         }
     }
 
-    // ---------- озвучка и субтитры ----------
-
-    /// info: сведения о файле, если их уже прочитали; второй раз ffprobe не запускаем.
-    fn look_for_tracks(&mut self, info: Option<ff::Info>, mute: bool) {
-        if self.tracks_asked || self.kind != Kind::Video {
-            return;
-        }
-        let Some(p) = self.path.clone() else { return };
-        self.tracks_asked = true;
-        let id = self.id;
-        self.spawn(move || Msg::Tracks { id, mute, info: info.or_else(|| ff::probe(&p)).unwrap_or_default(), files: subs::near(&p), sounds: subs::beside(&p, |p| files::kind(p) == Some(Kind::Audio)) });
-    }
-
-    /// Файл нынешней дорожки, если она внешняя.
-    fn sound_file(&self) -> Option<PathBuf> {
-        self.audios.get(self.audio)?.file.clone()
-    }
-
-    /// Запускает внешнюю дорожку с места, где сейчас видео, или убирает её.
-    fn cue_sound(&mut self) {
-        let (g, rate, d) = (self.gain(), SPEEDS[self.rate], self.shift[0]);
-        let file = self.sound_file();
-        let Engine::Mf(m) = &self.engine else { return self.ext = None };
-        let t = m.pos();
-        self.ext = match (self.ext.take(), file) {
-            (_, None) => None,
-            (Some(mut e), Some(f)) if e.path() == f => {
-                e.tune(rate, d);
-                e.seek(t);
-                Some(e)
-            }
-            (_, Some(f)) => {
-                unsafe { SetTimer(Some(self.hwnd), T_SOUND, 500, None) };
-                Some(Ff::sound(self.hwnd, WM_FF, self.id | EXT, &f, g, rate, d, self.lead.clone(), t))
-            }
-        };
-        self.push_volume();
-        self.sync_sound();
-    }
-
-    /// Сообщает внешней дорожке, где видео и идёт ли оно.
-    fn sync_sound(&mut self) {
-        if self.ext.is_some() && let Engine::Mf(m) = &self.engine {
-            let run = self.playing && self.rolling && !self.ended && self.seek_to.is_none() && !m.seeking();
-            self.lead.lock().unwrap().follow(m.pos(), run, SPEEDS[self.rate]);
-        }
-    }
-
-    fn got_tracks(&mut self, info: ff::Info, files: Vec<(PathBuf, Label)>, sounds: Vec<(PathBuf, Label)>) {
-        if let Engine::Mf(m) = &self.engine {
-            self.audio = m.audio_now().unwrap_or(0);
-            self.inner = self.audio;
-        }
-        self.audios = info.audios.clone();
-        if ff::available() {
-            self.audios.extend(sounds.into_iter().map(|(p, label)| ff::Track { file: Some(p), label, ..ff::Track::default() }));
-        }
-        let own = self.own_track().filter(|_| self.own.play);
-        // В самом видео звука нет, а рядом он лежит.
-        let only = (!info.audio && !self.audios.is_empty()).then_some(0);
-        self.subs = files.into_iter().map(|(p, l)| (l, SubSrc::File(p))).collect();
-        self.subs.extend(info.subs.iter().enumerate().filter(|t| !t.1.is_picture()).map(|(n, t)| (t.label.clone(), SubSrc::Inner(n))));
-        self.info = Some(info);
-        self.quiet = true;
-        let want = self.want_audio.as_ref().and_then(|w| self.audios.iter().position(|a| a.label == *w)).or_else(|| self.audio_by_lang()).or(only);
-        let want = own.or(want);
-        // Windows иногда включает не ту дорожку, что помечена в файле основной.
-        let main = || self.audios.iter().position(|a| a.main).filter(|n| self.easy(*n));
-        if let Some(n) = want.or_else(main)
-            && (n != self.audio || self.audios[n].file.is_some())
-        {
-            self.set_audio(n);
-        }
-        for p in self.own_files().subs.clone() {
-            self.own_sub(p);
-        }
-        let show = self.own.show.clone().map(|p| self.own_sub(p));
-        // Файл рядом с видео включается сам, вшитые только по выбору.
-        let n = match &self.want_sub {
-            _ if show.is_some() => show,
-            Some(None) => None,
-            Some(Some(w)) => self.subs.iter().position(|s| s.0 == *w),
-            None => self.auto_sub(),
-        };
-        if n.is_some() {
-            self.set_sub(n);
-        }
-        self.dirty = true;
-    }
-
-    /// Знает ли Windows кодек дорожки наверняка; остальные надёжнее отдать ffmpeg.
-    fn easy(&self, n: usize) -> bool {
-        let codec = |n: usize| self.audios.get(n).map_or("", |a| a.codec.as_str());
-        codec(n) == codec(self.inner) || matches!(codec(n), "aac" | "mp3" | "flac" | "opus" | "alac")
-    }
-
-    fn set_audio(&mut self, n: usize) {
-        let Some(t) = self.audios.get(n) else { return };
-        let (label, easy, file) = (t.label.clone(), self.easy(n), t.file.clone());
-        let inside = self.audios.iter().filter(|a| a.file.is_none()).count();
-        let at = self.pos();
-        self.audio = n;
-        let done = match &mut self.engine {
-            Engine::Mf(_) if file.is_some() => true,
-            Engine::Mf(m) => {
-                let ok = n == self.inner || (easy && m.select_audio(n, inside));
-                if ok {
-                    self.inner = n;
-                }
-                ok
-            }
-            Engine::Ff(f) => {
-                f.set_track(n, file);
-                true
-            }
-            Engine::None => true,
-        };
-        if done && (self.ext.is_some() || self.audios[n].file.is_some()) {
-            self.cue_sound();
-        }
-        if !done && let Some(i) = self.info.clone() {
-            self.start_ff(i, at);
-        }
-        if !self.quiet {
-            self.say(&trf("audio_is", &[&label]));
-        }
-    }
-
-    fn set_sub(&mut self, n: Option<usize>) {
-        self.sub_job.cancel();
-        self.sub_job = ff::Job::default();
-        self.sub_load += 1;
-        self.cues = Lines::default();
-        self.painter = None;
-        self.sub = n;
-        let Some((_, src)) = n.and_then(|n| self.subs.get(n)) else {
-            return self.say(tr("subs_off"));
-        };
-        let (p, inner) = match src {
-            SubSrc::File(p) => (p.clone(), None),
-            SubSrc::Inner(k) => (self.path.clone().unwrap_or_default(), Some(*k)),
-        };
-        let (load, job, tx, hwnd) = (self.sub_load, self.sub_job.clone(), self.tx.clone(), self.hwnd.0 as isize);
-        let ass = match inner {
-            Some(k) => self.info.as_ref().and_then(|i| i.subs.get(k)).is_some_and(|t| matches!(t.codec.as_str(), "ass" | "ssa")),
-            None => p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ass") || e.eq_ignore_ascii_case("ssa")),
-        };
-        let fonts = self.info.as_ref().map_or(vec![], |i| i.fonts.clone());
-        if ass && !fonts.is_empty() && !std::mem::replace(&mut self.fonts_asked, true) {
-            let (id, p, job) = (self.id, self.path.clone().unwrap_or_default(), self.font_job.clone());
-            self.spawn(move || {
-                sweep_fonts();
-                Msg::Fonts { id, files: ff::fonts(&p, &fonts, &font_dir(id), &job) }
-            });
-        }
-        self.spawn(move || {
-            let more = |s: &str| unsafe {
-                let _ = tx.send(Msg::Subs { load, cues: Lines::parse(s.into()), done: false });
-                let _ = PostMessageW(Some(HWND(hwnd as _)), WM_WAKE, WPARAM(0), LPARAM(0));
-            };
-            let text = match inner {
-                Some(k) => ff::subtitles(&p, k, ass, &job, more),
-                None if std::fs::metadata(&p).is_ok_and(|m| m.len() > ff::SUB_ROOM) => None,
-                None => std::fs::read(&p).ok().map(|b| subs::decode(&b)),
-            };
-            Msg::Subs { load, cues: text.map(Lines::parse).unwrap_or_default(), done: true }
-        });
-        if !self.quiet {
-            self.say(tr("subs_load"));
-        }
-    }
-
-    fn pick(&mut self, it: Item) {
-        self.quiet = false;
-        if let Item::Do(c) = it {
-            return self.run(c);
-        }
-        match it {
-            Item::Head(_) | Item::Do(_) | Item::Step(_) => {}
-            Item::ListHead => {}
-            Item::Device(n) => self.set_device(n),
-            Item::File(n) => {
-                if let Some(p) = self.list.get(n).cloned().filter(|p| Some(p) != self.path.as_ref()) {
-                    // Над видео список мешает, а под музыкой удобен.
-                    self.menu = files::kind(&p) == Some(Kind::Audio);
-                    self.visit(&p, false);
-                }
-            }
-            Item::Recent(n) => self.open_recent(n),
-            Item::Audio(n) => {
-                self.own.play = false;
-                self.want_audio = self.audios.get(n).map(|a| a.label.clone());
-                if n != self.audio {
-                    self.set_audio(n);
-                }
-            }
-            Item::NoSubs => {
-                self.own.show = None;
-                self.want_sub = Some(None);
-                self.set_sub(None);
-            }
-            Item::Sub(n) => {
-                self.own.show = None;
-                self.want_sub = self.subs.get(n).map(|s| Some(s.0.clone()));
-                self.set_sub(Some(n));
-            }
-        }
-    }
-
-    // ---------- сдвиг звука и субтитров ----------
-
-    /// d: -1 раньше, 1 позже, 0 убрать сдвиг.
-    fn set_shift(&mut self, k: usize, d: f64) {
-        if !self.has_video || self.anim || (k == 1 && self.sub.is_none()) {
-            return;
-        }
-        let (step, max) = [(0.05, 5.0), (0.1, 60.0)][k];
-        let v = if d == 0.0 { 0.0 } else { (((self.shift[k] / step).round() + d) * step).clamp(-max, max) };
-        self.shift[k] = v;
-        if k == 0 {
-            // Звук перезапускается, поэтому ждём, пока закончат нажимать.
-            unsafe { SetTimer(Some(self.hwnd), T_SHIFT, 250, None) };
-        }
-        let what = [tr("sound"), tr("subs")][k];
-        let s = match v {
-            v if v.abs() < 0.001 => trf("sh_none", &[&what]),
-            v => trf(if v > 0.0 { "sh_later" } else { "sh_sooner" }, &[&what, &trf("sec", &[&seconds(v.abs())])]),
-        };
-        self.say(&s);
-    }
-
-    fn apply_shift(&mut self) {
-        let d = self.shift[0];
-        match &mut self.engine {
-            Engine::Mf(_) if self.ext.is_some() => self.cue_sound(),
-            Engine::Mf(m) => m.set_delay(d),
-            Engine::Ff(f) => f.set_delay(d),
-            Engine::None => {}
-        }
-    }
-
-    // ---------- главы ----------
-
-    pub fn chapters(&self) -> &[(f64, String)] {
-        self.info.as_ref().filter(|_| self.is_media()).map_or(&[], |i| &i.chapters)
-    }
-
-    /// Глава, в которую попадает момент t.
-    pub fn chapter_at(&self, t: f64) -> Option<usize> {
-        self.chapters().iter().rposition(|c| c.0 <= t)
-    }
-
-    pub fn chapter_name(&self, n: usize) -> String {
-        match self.chapters()[n].1.as_str() {
-            "" => trf("chapter", &[&(n + 1)]),
-            s => s.into(),
-        }
-    }
-
-    fn go_chapter(&mut self, d: i32) {
-        let all = self.chapters();
-        if all.is_empty() {
-            if self.is_media() {
-                self.say(tr("no_chap"));
-            }
-            return;
-        }
-        // После перемотки позиция бывает на долю кадра раньше начала главы.
-        let t = self.pos() + 0.1;
-        let n = if d > 0 {
-            all.iter().position(|c| c.0 > t)
-        } else {
-            // В начале главы идём к предыдущей, дальше сначала возвращаемся к началу этой.
-            Some(all.iter().rposition(|c| c.0 <= t - 3.0).unwrap_or(0))
-        };
-        let Some(n) = n else { return self.say(tr("last_chap")) };
-        let (at, s) = (all[n].0, format!("{}  ·  {}", trf("of", &[&(n + 1), &all.len()]), self.chapter_name(n)));
-        self.seek(at, false);
-        self.say(&s);
-    }
-
-    // ---------- статистика ----------
-
-    fn toggle_stats(&mut self) {
-        self.decoders = None;
-        if self.stats.take().is_none() {
-            self.decoders = Some(Decoders::find(&self.g.d3d));
-            self.stats = Some(vec![]);
-            self.watch = Watch::default();
-            self.ask_info();
-            self.update_stats();
-        }
-        self.dirty = true;
-        self.tick();
-    }
-
-    /// Кодек музыки обычно не нужен, поэтому узнаём его, только когда статистика открыта.
-    /// У видео сведения приходят вместе с дорожками.
-    fn ask_info(&mut self) {
-        if self.stats.is_some() && self.info.is_none() && self.kind == Kind::Audio && ff::available() {
-            let (id, p) = (self.id, self.path.clone().unwrap());
-            self.spawn(move || Msg::Info { id, info: ff::probe(&p) });
-        }
-    }
-
-    /// Считает, насколько видеодекодер был занят этим файлом с прошлого раза.
-    fn watch_decoder(&mut self, own: HANDLE) {
-        let Some(d) = &self.decoders else { return };
-        let sum = match &self.engine {
-            // Звуковой ffmpeg видеокарту не трогает, и ответа про него нет.
-            Engine::Ff(f) => f.processes().filter_map(|p| d.busy(p)).reduce(|a, b| a + b),
-            _ => d.busy(own),
-        };
-        // На паузе и во время перемотки выводов не делаем.
-        self.watch.add(sum, self.stats_at.elapsed().as_secs_f64(), self.playing && self.ready && self.seek_to.is_none());
-    }
-
-    /// Кто сейчас декодирует видео.
-    fn decoding(&self) -> Decoding {
-        match &self.engine {
-            // Тут знаем точно: сами запускали ffmpeg без видеокарты.
-            Engine::Ff(f) if !f.hardware() => Decoding::Cpu,
-            _ => self.watch.state(),
-        }
-    }
-
-    fn update_stats(&mut self) {
-        if self.stats.is_none() {
-            return;
-        }
-        let own = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
-        self.watch_decoder(own);
-        self.stats_at = Instant::now();
-        self.dirty = true;
-        let rate = |f: f64| trf("fps", &[&((f * 100.0).round() / 100.0)]);
-        let mb = |b: usize| trf("mb", &[&format!("{:.0}", b as f64 / 1048576.0)]);
-        let codec = |s: &str| match s {
-            "h264" => "H264".into(),
-            "hevc" => "H265 (HEVC)".into(),
-            "mpeg4" => "MPEG-4".into(),
-            "mpeg2video" => "MPEG-2".into(),
-            "vorbis" => "Vorbis".into(),
-            "opus" => "Opus".into(),
-            s if s.starts_with("pcm_") => "PCM".into(),
-            s => s.to_uppercase(),
-        };
-        let mut v: Vec<(&'static str, String)> = vec![];
-        let size = self.path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
-        let len = |b: u64| if b >= 1 << 30 { trf("gb", &[&format!("{:.2}", b as f64 / 1073741824.0)]) } else { trf("mb", &[&format!("{:.1}", b as f64 / 1048576.0)]) };
-        if self.is_media() {
-            v.push((tr("st_engine"), if matches!(self.engine, Engine::Mf(_)) { "Windows (Media Foundation)" } else { "FFmpeg" }.into()));
-            if self.has_video {
-                let full = match (&self.engine, &self.info) {
-                    (Engine::Mf(m), _) if m.size.0 > 0 => m.size,
-                    (_, Some(i)) => i.full,
-                    _ => (0, 0),
-                };
-                let mut s = format!("{}×{}", full.0, full.1);
-                if let Some(i) = self.info.as_ref().filter(|i| i.video) {
-                    s = format!("{}  ·  {s}  ·  {}", codec(&i.codec), rate(i.full_fps));
-                }
-                v.push((tr("st_video"), s));
-                if let Engine::Ff(f) = &self.engine
-                    && ((f.info.w, f.info.h) != f.info.full || f.info.fps != f.info.full_fps)
-                {
-                    // Через канал идут несжатые кадры, поэтому большое видео уменьшаем.
-                    v.push((tr("st_out"), format!("{}×{}  ·  {}", f.info.w, f.info.h, rate(f.info.fps))));
-                }
-                {
-                    let s = match self.decoding() {
-                        Decoding::Card(l) => trf("dec_card", &[&(l * 100.0).clamp(1.0, 100.0).round()]),
-                        Decoding::Cpu => tr("dec_cpu").into(),
-                        Decoding::Wait => tr("dec_wait").into(),
-                        Decoding::Unknown => tr("dec_none").into(),
-                    };
-                    v.push((tr("st_dec"), s));
-                }
-            }
-            if let Some(a) = self.audios.get(self.audio).filter(|a| a.file.is_some()) {
-                v.push((tr("sound"), format!("{}  ·  {}", tr("ext_file"), a.label)));
-            } else if let Some(a) = self.info.as_ref().and_then(|i| i.audios.get(self.audio)) {
-                v.push((tr("sound"), format!("{}  ·  {}", codec(&a.codec), a.label)));
-            }
-            let d = self.duration();
-            v.push((tr("st_file"), if d > 1.0 { format!("{}  ·  {}", len(size), trf("mbps", &[&format!("{:.1}", size as f64 * 8.0 / d / 1e6)])) } else { len(size) }));
-            if let Engine::Mf(m) = &self.engine
-                && self.has_video
-                && let Some((shown, lost)) = m.frames()
-            {
-                v.push((tr("st_frames"), trf("frames", &[&shown, &lost])));
-            }
-        } else if let Some(p) = &self.photo {
-            let s = unsafe { p.bmp.GetPixelSize() };
-            v.push((tr("st_photo"), format!("{}×{}  ·  {}", p.size.0, p.size.1, len(size))));
-            v.push((tr("st_loaded"), format!("{}×{}", s.width, s.height)));
-        }
-        let own = files::memory(own);
-        v.push((tr("st_mem"), match &self.engine {
-            Engine::Ff(f) => format!("{}  +  FFmpeg {}", mb(own), mb(f.processes().map(files::memory).sum())),
-            Engine::Mf(_) if let Some(e) = &self.ext => format!("{}  +  FFmpeg {}", mb(own), mb(e.processes().map(files::memory).sum())),
-            _ => mb(own),
-        }));
-        let [a, b] = self.opened;
-        let (all, by) = (a.0 + b.0, a.1 + b.1);
-        if all > 0 {
-            v.push(("FFmpeg", trf("ff_used", &[&by, &all])));
-        }
-        let sums = [tr("st_file"), tr("st_photo"), tr("st_video"), tr("st_out")];
-        for s in v.iter_mut().filter(|s| sums.contains(&s.0)) {
-            s.1 = lang::dec(&s.1);
-        }
-        self.stats = Some(v);
-    }
-
-    // ---------- меню по правой кнопке ----------
-
-    pub fn menu_key(&mut self) {
-        self.right_click((self.g.w / 2) as i32, (self.g.h / 3) as i32);
-    }
-
-    pub fn right_click(&mut self, x: i32, y: i32) {
-        if self.picking.is_some() || self.settings.is_some() || self.drag.is_some() {
-            return;
-        }
-        self.ask = None;
-        self.mouse = self.dip(x, y);
-        (self.menu, self.page, self.menu_at, self.scroll) = (true, Page::Quick, Some(self.mouse), 0);
-        self.hover = self.hit(self.mouse.0, self.mouse.1);
-        self.poke();
-        self.dirty = true;
-    }
-
-    fn run(&mut self, c: Cmd) {
-        match c {
-            Cmd::Settings => return self.open_settings(self.settings.unwrap_or(0)),
-            Cmd::Recent => return self.show_page(Page::Recent),
-            Cmd::Goto => return self.open_ask(),
-            Cmd::Ab => return self.mark_ab(),
-            Cmd::Sound => return self.show_page(Page::Sound),
-            Cmd::Loop => {
-                self.looped = !self.looped;
-                return self.say(if self.looped { tr("loop_on") } else { tr("loop_off") });
-            }
-            Cmd::Top => {
-                self.top = !self.top;
-                self.acts.push(Act::Top(self.top));
-                return self.say(if self.top { tr("top") } else { tr("top_off") });
-            }
-            _ => {}
-        }
-        let Some(p) = self.path.clone() else { return };
-        match c {
-            Cmd::Shot => self.save_shot(p),
-            Cmd::Reveal => self.acts.push(Act::Reveal(p)),
-            Cmd::Delete => {
-                // После последнего файла показываем предыдущий.
-                let i = self.list.iter().position(|x| *x == p);
-                let next = i.and_then(|i| self.list.get(i + 1).or_else(|| self.list.get(i.checked_sub(1)?))).cloned();
-                // Файл надо отпустить, иначе Windows его не удалит.
-                self.stop();
-                self.id += 1;
-                self.path = None;
-                self.photo = None;
-                self.error = None;
-                self.playing = false;
-                self.keep_awake();
-                files::drop_recent(&p);
-                self.visited.retain(|v| *v != p);
-                self.load_recent();
-                self.acts.push(Act::Recycle { path: p, next });
-                self.dirty = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn open_ask(&mut self) {
-        if self.is_media() && self.duration() > 0.0 {
-            self.menu = false;
-            self.toast = None;
-            self.ask = Some(String::new());
-            self.poke();
-        }
-    }
-
-    /// Клавиши, пока набирают время; остальные в это время не действуют.
-    fn ask_key(&mut self, k: VIRTUAL_KEY, repeat: bool) {
-        let Some(s) = &mut self.ask else { return };
-        match k.0 {
-            n @ (0x30..=0x39 | 0x60..=0x69) if s.len() < 6 => {
-                // Нули впереди ничего не значат.
-                let c = (b'0' + (n & 0xf) as u8) as char;
-                if !(s.is_empty() && c == '0') {
-                    s.push(c);
-                }
-            }
-            n if n == VK_BACK.0 => {
-                s.pop();
-            }
-            n if n == VK_ESCAPE.0 => self.ask = None,
-            n if n == VK_RETURN.0 && !repeat => {
-                let t = files::typed_time(s);
-                // Дальше конца идти некуда: пусть поправят.
-                if t <= self.duration() {
-                    self.ask = None;
-                    self.seek(t, false);
-                }
-            }
-            _ => {}
-        }
-        self.poke();
-    }
-
-    fn load_devices(&mut self) {
-        let mut v = sound::list();
-        let main = sound::default_id().and_then(|id| v.iter().find(|d| d.0 == id)).map(|d| format!("  ·  {}", d.1));
-        if let Some((id, name)) = sound::chosen()
-            && !v.iter().any(|d| d.0 == id)
-        {
-            v.push((id, trf("off_dev", &[&name])));
-        }
-        v.insert(0, (String::new(), format!("{}{}", tr("dev_win"), main.unwrap_or_default())));
-        self.devices = v;
-    }
-
-    /// Какая строка в списке устройств выбрана.
-    pub fn device_at(&self) -> usize {
-        let Some((id, _)) = sound::chosen() else { return 0 };
-        self.devices.iter().position(|d| d.0 == id).unwrap_or(0)
-    }
-
-    fn set_device(&mut self, n: usize) {
-        let Some(d) = self.devices.get(n).cloned() else { return };
-        // «Не подключено» только для глаз, в файл пишем настоящее имя.
-        let old = sound::chosen().filter(|c| c.0 == d.0);
-        let d = if n == 0 { None } else { old.or(Some(d)) };
-        let mut c = Config::load();
-        c.device = d.clone();
-        c.save();
-        sound::choose(d);
-        self.device_changed();
-        let on = sound::mine_id().is_some();
-        self.say(&match sound::chosen() {
-            None => trf("dev_is", &[&tr("dev_win")]),
-            Some(d) if on => trf("dev_is", &[&d.1]),
-            Some(d) => trf("dev_gone", &[&d.1]),
-        });
-    }
-
-    /// Выбрали другое устройство, либо выбранное подключили или отключили.
-    pub fn device_changed(&mut self) {
-        // Звуковой поток ffmpeg следит за выбором сам. А Media Foundation «как в Windows»
-        // обратно не умеет: до следующего файла ведём её за системным устройством сами.
-        let now = sound::mine_id().or_else(|| self.device_now.as_ref().and_then(|_| sound::default_id()));
-        if let Engine::Mf(m) = &self.engine
-            && now != self.device_now
-            && let Some(id) = &now
-        {
-            if self.has_video && self.device_turns >= 3 {
-                // Каждая смена на ходу стоит Windows около 20 МБ до закрытия файла:
-                // открываем его заново на том же месте.
-                self.keep_place();
-                if let Some(p) = self.path.clone() {
-                    self.visit(&p, false);
-                }
-            } else {
-                m.set_device(id);
-                self.device_now = now;
-                self.device_turns += 1;
-            }
-        }
-        let any = sound::chosen().is_some() || self.device_now.is_some();
-        if any != self.device_watch.is_some() {
-            self.device_watch = if any { sound::Watch::new(self.hwnd, WM_SOUND) } else { None };
-        }
-        if self.menu && self.page == Page::Sound {
-            self.load_devices();
-            self.dirty = true;
-        }
-    }
-
-    /// Показывает список вместо меню или убирает его.
-    fn show_page(&mut self, p: Page) {
-        if self.menu && self.page == p {
-            self.menu = false;
-        } else {
-            if !self.menu {
-                self.menu_at = None;
-            }
-            (self.menu, self.page, self.scroll) = (true, p, 0);
-            if p == Page::List {
-                // Нынешний файл сразу на виду.
-                let (now, fit) = (self.list.iter().position(|x| Some(x) == self.path.as_ref()).unwrap_or(0) + 1, self.rows_fit());
-                self.scroll = now.saturating_sub(fit / 2).min((self.list.len() + 1).saturating_sub(fit));
-            }
-            if p == Page::Sound {
-                self.load_devices();
-            }
-            if p == Page::Recent {
-                self.load_recent();
-                if self.items().is_empty() {
-                    self.menu = false;
-                    self.say(tr("recent_none"));
-                }
-            }
-        }
-        self.hover = self.hit(self.mouse.0, self.mouse.1);
-        self.poke();
-    }
-
-    // ---------- настройки ----------
-
-    pub fn open_settings(&mut self, tab: u8) {
-        (self.menu, self.ask) = (false, None);
-        (self.settings, self.scroll, self.sure) = (Some(tab), 0, None);
-        self.grab = None;
-        self.note.clear();
-        self.toast = None;
-        if TABS[tab as usize].lines.contains(&Line::Device) {
-            self.load_devices();
-        }
-        if tab == set::LANGUAGE {
-            // Нынешний язык сразу на виду.
-            let fit = self.lines_fit();
-            self.scroll = (self.lang + 1).saturating_sub(fit);
-        }
-        self.poke();
-    }
-
-    /// Меняет настройку, сразу применяет и записывает в файл.
-    fn set_opt(&mut self, i: usize, v: u8) {
-        self.opts[i] = v;
-        let mut c = Config::load();
-        c.opts = self.opts;
-        c.save();
-        self.apply_opt(i);
-        self.dirty = true;
-    }
-
-    fn apply_opt(&mut self, i: usize) {
-        match i {
-            set::CROP => self.set_crop(self.opts[i]),
-            // Не через set_volume: она включает звук, выключенный клавишей M.
-            set::BOOST if self.opts[i] == 0 && self.volume > 1.0 => {
-                self.volume = 1.0;
-                self.apply_volume();
-            }
-            set::LANG => {
-                self.want_audio = None;
-                if let Some(n) = self.audio_by_lang()
-                    && n != self.audio
-                {
-                    self.set_audio(n);
-                }
-            }
-            set::SUBS => {
-                self.want_sub = None;
-                let n = self.auto_sub();
-                if n != self.sub {
-                    self.set_sub(n);
-                }
-            }
-            set::PRELOAD if self.photo.is_some() => self.preload(),
-            set::PREVIEW if self.opts[i] == 0 => self.drop_look(),
-            set::RECENT => {
-                if self.opts[i] == 0 {
-                    self.visited.clear();
-                    files::forget_recent();
-                }
-                self.load_recent();
-            }
-            _ => {}
-        }
-    }
-
-    fn do_job(&mut self, j: Job) {
-        // Необратимое просит второй щелчок.
-        if j != Job::Assoc && self.sure != Some(j) {
-            self.sure = Some(j);
-            return;
-        }
-        self.sure = None;
-        match j {
-            Job::Assoc => self.acts.push(Act::Register),
-            Job::Forget => {
-                self.visited.clear();
-                files::forget();
-                self.load_recent();
-            }
-            Job::Keys => {
-                self.keys = keys::defaults();
-                self.save_keys();
-            }
-            Job::Reset => {
-                let old = std::mem::replace(&mut self.opts, set::defaults());
-                let mut c = Config::load();
-                c.opts = self.opts;
-                c.save();
-                self.load_devices();
-                self.set_device(0);
-                (0..old.len()).filter(|i| old[*i] != set::OPTS[*i].def).for_each(|i| self.apply_opt(i));
-            }
-        }
-    }
-
-    pub fn line(&self, n: u8) -> Option<Line> {
-        TABS[self.settings? as usize].lines.get(n as usize).copied()
-    }
-
-    /// d: стрелка в строке; 0: щелчок по самой строке.
-    fn set_line(&mut self, n: u8, d: i32) {
-        let Some(l) = self.line(n) else { return };
-        if !matches!(l, Line::Do(_)) {
-            self.sure = None;
-        }
-        match l {
-            Line::Opt(i) => {
-                let step = if d == 0 { 1 } else { d };
-                self.set_opt(i, (self.opts[i] as i32 + step).rem_euclid(set::OPTS[i].count() as i32) as u8);
-            }
-            Line::Now(k) => self.adjust(k, d),
-            Line::Device => {
-                let (n, step) = (self.devices.len().max(1) as i32, if d == 0 { 1 } else { d });
-                self.set_device((self.device_at() as i32 + step).rem_euclid(n) as usize);
-            }
-            Line::Loop if self.is_media() => self.run(Cmd::Loop),
-            Line::Top => self.run(Cmd::Top),
-            Line::Stats => self.toggle_stats(),
-            Line::Do(j) => self.do_job(j),
-            Line::Lang(i) => self.set_lang(i as usize),
-            Line::Bind(i) => {
-                self.grab = Some(i as usize);
-                self.note.clear();
-            }
-            _ => {}
-        }
-    }
-
-    /// Меняет язык надписей: 0 как в Windows.
-    fn set_lang(&mut self, n: usize) {
-        let tag = if n == 0 { "" } else { lang::ALL[n - 1].tag };
-        let mut c = Config::load();
-        c.lang = tag.into();
-        c.save();
-        lang::set(tag);
-        self.lang = n;
-        self.note.clear();
-        self.g.relang();
-        self.load_devices();
-        self.load_recent();
-        self.dirty = true;
-    }
-
-    /// Самый первый запуск: сначала спрашиваем язык, файлы подождут.
-    pub fn welcome(&mut self, files: Vec<PathBuf>) {
-        (self.picking, self.held) = (Some(lang::system()), files);
-        self.dirty = true;
-    }
-
-    fn pick_key(&mut self, n: usize, k: VIRTUAL_KEY, repeat: bool) {
-        let (all, half) = (lang::ALL.len(), lang::ALL.len().div_ceil(2));
-        let to = match k {
-            VK_RETURN | VK_SPACE if !repeat => return self.pick_lang(n),
-            VK_UP => n.checked_sub(1),
-            VK_DOWN => Some(n + 1),
-            VK_LEFT => n.checked_sub(half),
-            VK_RIGHT => Some(n + half),
-            _ => None,
-        };
-        if let Some(to) = to.filter(|t| *t < all) {
-            self.picking = Some(to);
-            self.dirty = true;
-        }
-    }
-
-    fn pick_lang(&mut self, n: usize) {
-        self.picking = None;
-        self.set_lang(n + 1);
-        let v = std::mem::take(&mut self.held);
-        if !v.is_empty() {
-            self.open_many(v);
-        }
-    }
-
-    /// Имеет ли смысл менять это прямо сейчас.
-    pub fn can_adjust(&self, k: u8) -> bool {
-        match k {
-            set::SOUND_SHIFT => self.has_video && self.is_media() && !self.anim,
-            set::SUB_SHIFT => self.has_video && self.is_media() && self.sub.is_some(),
-            set::SPEED => self.is_media(),
-            set::SLEEP => self.is_media() && !self.anim,
-            _ => true,
-        }
-    }
-
-    /// d: -1 меньше, 1 больше, 0 вернуть как было.
-    fn adjust(&mut self, k: u8, d: i32) {
-        if !self.can_adjust(k) {
-            return;
-        }
-        let step = |v: usize, def: usize, n: usize| if d == 0 { def } else { (v as i32 + d).clamp(0, n as i32 - 1) as usize };
-        match k {
-            set::SPEED => self.set_rate(step(self.rate, 2, SPEEDS.len())),
-            set::SLEEP => self.set_sleep(step(self.sleep, 0, set::SLEEP_END + 1)),
-            set::SIZE => self.set_opt(set::SUB_SIZE, step(self.opts[set::SUB_SIZE] as usize, 1, set::SUB_SCALE.len()) as u8),
-            _ => self.set_shift(k as usize, d as f64),
-        }
-    }
-
-    pub fn adjust_text(&self, k: u8) -> String {
-        match k {
-            set::SPEED => lang::dec(&format!("{}×", SPEEDS[self.rate])),
-            set::SLEEP if self.sleep == set::SLEEP_END => tr("at_end").into(),
-            set::SLEEP => self.sleep_left().map_or(tr("off").into(), |m| trf("min", &[&m])),
-            set::SIZE => set::value(set::OPTS[set::SUB_SIZE].vals[self.opts[set::SUB_SIZE] as usize]),
-            _ => match self.shift[k as usize] {
-                v if v.abs() < 0.001 => trf("sec", &[&0]),
-                v => trf("sec", &[&format!("{}{}", if v > 0.0 { "+" } else { "−" }, seconds(v.abs()))]),
-            },
-        }
-    }
-
-    fn audio_by_lang(&self) -> Option<usize> {
-        let l = set::OPTS[set::LANG].vals[self.opts[set::LANG] as usize];
-        let l = lang::track_no(l.strip_prefix('@')?)?;
-        // Если такая уже играет, другую с тем же языком не ищем.
-        let fits = |a: &ff::Track| a.label.speaks(l);
-        if self.audios.get(self.audio).is_some_and(fits) { Some(self.audio) } else { self.audios.iter().position(fits) }
-    }
-
-    /// Какие субтитры включить самим.
-    fn auto_sub(&self) -> Option<usize> {
-        // Из подходящих берём лучшие, из одинаковых первые.
-        let best = |fits: &dyn Fn(&Label) -> bool| {
-            let all = self.subs.iter().enumerate().filter(|(_, s)| fits(&s.0));
-            all.min_by_key(|(_, s)| s.0.rank()).map(|(i, _)| i)
-        };
-        let l = match self.opts[set::SUBS] {
-            // Если рядом ничего нет, то файл, который сами бросили на окно.
-            0 => return best(&|s| s.near).or_else(|| self.subs.iter().position(|s| matches!(s.1, SubSrc::File(_)))),
-            set::NO_SUBS => return None,
-            n => set::OPTS[set::SUBS].vals[n as usize],
-        };
-        let l = l.strip_prefix('@').and_then(lang::track_no)?;
-        // Язык в файле бывает указан неверно, тогда выручает название дорожки.
-        let find = |forced: bool| {
-            let ok = |s: &Label| (s.rank() == lang::FORCED) == forced;
-            best(&|s| ok(s) && s.speaks(l)).or_else(|| best(&|s| ok(s) && s.mentions(l)))
-        };
-        // Файл, в имени которого язык не указан.
-        let plain = || best(&|s| s.near && s.lang.is_none() && matches!(&*s.text, "" | "full" | "default" | "sdh" | "cc"));
-        find(false).or_else(plain).or_else(|| find(true))
-    }
-
-    pub fn recycled(&mut self, p: &Path, next: Option<PathBuf>, ok: bool) {
-        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        if !ok {
-            self.open(p);
-            return self.say(tr("e_delete"));
-        }
-        files::set_resume(p, None);
-        self.list.retain(|x| x != p);
-        self.cache.retain(|c| c.0 != p);
-        match next {
-            Some(n) => self.open(&n),
-            None => self.acts.push(Act::Title("Blik".into())),
-        }
-        self.say(&trf("binned", &[&name]));
-    }
-
-    fn fps(&self) -> f64 {
-        let i = match &self.engine {
-            Engine::Ff(f) => Some(&f.info),
-            _ => self.info.as_ref(),
-        };
-        i.map(|i| i.fps).filter(|f| *f > 1.0).unwrap_or(25.0)
-    }
-
-    fn save_shot(&mut self, p: PathBuf) {
-        if !self.has_video || self.busy_shot {
-            return;
-        }
-        if !ff::available() {
-            return self.say(tr("shot_ff"));
-        }
-        let (t, fps) = (self.pos().min(self.duration() - 0.5 / self.fps()).max(0.0), self.fps());
-        // На экране последний кадр не позже t, а ffmpeg берёт первый не раньше указанного времени.
-        let at = if let Engine::Ff(f) = &self.engine { f.frame_at(0.0) } else { (t - 1.0 / fps + 0.001).max(0.0) };
-        self.busy_shot = true;
-        self.spawn(move || Msg::Shot { ok: files::shot_path(&p, t).is_some_and(|out| ff::save_frame(&p, at, &out)) });
-    }
-
-    /// Один кадр вперёд или назад, воспроизведение встаёт на паузу.
-    fn step(&mut self, d: f64) {
-        if !self.has_video || !self.ready {
-            return;
-        }
-        if self.playing {
-            self.toggle();
-        }
-        if d > 0.0
-            && self.seek_to.is_none()
-            && let Engine::Mf(m) = &self.engine
-            && m.step()
-        {
-            return;
-        }
-        let t = if let Engine::Ff(f) = &self.engine { f.frame_at(d) } else { self.pos() + d / self.fps() };
-        self.seek(t, false);
-    }
-
-    /// Есть из чего выбирать: единственная дорожка в меню не нужна, если она не из файла.
-    fn many_sounds(&self) -> bool {
-        self.audios.len() > 1 || self.audios.iter().any(|a| a.file.is_some())
-    }
-
-    pub fn has_tracks(&self) -> bool {
-        self.kind == Kind::Video && self.is_media() && (self.many_sounds() || !self.subs.is_empty())
-    }
-
-    pub fn items(&self) -> Vec<Item> {
-        let mut v = vec![];
-        if self.page == Page::Sound {
-            v.push(Item::Head(tr("where_sound")));
-            v.extend((0..self.devices.len()).map(Item::Device));
-            return v;
-        }
-        if self.page == Page::List {
-            v.push(Item::ListHead);
-            v.extend((0..self.list.len()).map(Item::File));
-            return v;
-        }
-        if self.page == Page::Recent {
-            let mut n = (0..self.recent.len()).filter(|n| Some(&self.recent[*n].0) != self.path.as_ref()).map(Item::Recent).peekable();
-            if n.peek().is_some() {
-                v.push(Item::Head(tr("recents")));
-                v.extend(n);
-            }
-            return v;
-        }
-        if self.page == Page::Quick {
-            for k in [set::SPEED, set::SLEEP, set::SOUND_SHIFT, set::SUB_SHIFT, set::SIZE] {
-                if self.can_adjust(k) && (k != set::SIZE || self.sub.is_some()) {
-                    v.push(Item::Step(k));
-                }
-            }
-            if self.is_media() {
-                v.push(Item::Do(Cmd::Loop));
-                if self.duration() > 0.0 {
-                    v.push(Item::Do(Cmd::Ab));
-                    v.push(Item::Do(Cmd::Goto));
-                }
-                v.push(Item::Do(Cmd::Sound));
-            }
-            v.push(Item::Do(Cmd::Top));
-            if self.has_video {
-                v.push(Item::Do(Cmd::Shot));
-            }
-            if self.path.is_some() {
-                v.extend([Cmd::Reveal, Cmd::Delete].map(Item::Do));
-            }
-            if self.opts[set::RECENT] == 1 {
-                v.push(Item::Do(Cmd::Recent));
-            }
-            v.push(Item::Do(Cmd::Settings));
-            return v;
-        }
-        if self.many_sounds() {
-            v.push(Item::Head(tr("dub")));
-            v.extend((0..self.audios.len()).map(Item::Audio));
-        }
-        if !self.subs.is_empty() {
-            v.extend([Item::Head(tr("subs")), Item::NoSubs]);
-            v.extend((0..self.subs.len()).map(Item::Sub));
-        }
-        v
-    }
-
-    /// Есть ли сейчас субтитры на экране.
-    pub fn subs_shown(&self) -> bool {
-        !self.sub_text.is_empty() || self.painter.as_ref().is_some_and(|p| !p.is_empty())
-    }
-
-    /// Куда рисовать субтитры ASS: размеры кадра и окна в единицах интерфейса.
-    fn sub_view(&self) -> Option<SubView> {
-        let ((w, h), full) = match &self.engine {
-            Engine::Mf(m) if m.size.0 > 0 => ((m.size.0 as f32, m.size.1 as f32), m.size.1 as f32),
-            Engine::Ff(f) if f.info.w > 0 => ((f.info.w as f32, f.info.h as f32), f.info.full.1 as f32),
-            _ => return None,
-        };
-        let (x, y, vw, vh) = self.fitted(w, h);
-        let (sw, sh) = self.size();
-        let px = sw / self.g.w.max(1) as f32;
-        let video = R::new(x * px, y * px, vw * px, vh * px);
-        let (l, t) = (video.x.max(0.0), video.y.max(0.0));
-        Some(SubView {
-            area: R::new(l, t, (video.x + video.w).min(sw) - l, (video.y + video.h).min(sh) - t),
-            pixel: video.h / full.max(1.0),
-            video,
-            zoom: set::SUB_SCALE[self.opts[set::SUB_SIZE] as usize],
-            back: self.opts[set::SUB_BACK] == 1,
-        })
-    }
-
-    /// Обновляет субтитры к текущему моменту; true, если картинка изменилась.
-    pub fn update_sub_text(&mut self) -> bool {
-        let t = self.pos() - self.shift[1];
-        let styled = matches!(self.cues, Lines::Ass(_)) && self.opts[set::SUB_LOOK] == 0 && self.has_video;
-        let view = if styled { self.sub_view() } else { None };
-        let mut moved = false;
-        match (&self.cues, view) {
-            (Lines::Ass(d), Some(v)) => {
-                if self.painter.is_none() {
-                    self.painter = self.g.painter().ok();
-                    if let Some(p) = self.painter.as_mut().filter(|_| !self.font_files.is_empty()) {
-                        p.add_fonts(&self.font_files);
-                    }
-                }
-                if let Some(p) = &mut self.painter {
-                    if self.playing && Instant::now() < self.sub_rest {
-                        return false;
-                    }
-                    moved = p.update(d, t, v);
-                }
-            }
-            _ => moved |= self.painter.take().is_some(),
-        }
-        let s = if self.cues.is_empty() || self.painter.is_some() { String::new() } else { self.cues.at(t) };
-        let new = moved || s != self.sub_text;
-        self.sub_text = s;
-        new
-    }
-
-    /// Привязывает кадр Media Foundation к слою окна.
-    fn attach(&mut self) {
-        if let Engine::Mf(m) = &self.engine
-            && self.has_video
-            && m.size.0 > 0
-        {
-            self.layout_video();
-            let h = m.swapchain();
-            if h.is_some() {
-                let _ = self.g.set_video(h);
-            }
-        }
-    }
-
-    pub fn fitted(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
-        let (ww, wh) = (self.g.w as f32, self.g.h as f32);
-        let crop = if self.kind == Kind::Video { self.crop } else { 0 };
-        let a = if crop > 0 { self.area.unwrap_or(ff::WHOLE) } else { ff::WHOLE };
-        // Всё, что не влезло, просто выходит за край окна.
-        let (kx, ky) = (ww / (w * a.2), wh / (h * a.3));
-        let k = match crop {
-            0 => kx.min(ky),
-            1 => (kx * ky).sqrt(),
-            _ => kx.max(ky),
-        };
-        let (vw, vh) = ((w * k).round().max(1.0), (h * k).round().max(1.0));
-        ((ww / 2.0 - (a.0 + a.2 / 2.0) * vw).floor(), (wh / 2.0 - (a.1 + a.3 / 2.0) * vh).floor(), vw, vh)
-    }
-
-    /// Есть ли что обрезать: полосы по краям окна или вшитые в видео.
-    fn can_crop(&self) -> bool {
-        let (w, h) = match &self.engine {
-            Engine::Mf(m) => (m.size.0 as f32, m.size.1 as f32),
-            Engine::Ff(f) => (f.info.w as f32, f.info.h as f32),
-            Engine::None => return false,
-        };
-        let a = self.area.unwrap_or(ff::WHOLE);
-        let (ww, wh) = (self.g.w as f32, self.g.h as f32);
-        let whole = (ww / w).min(wh / h);
-        let fill = (ww / (w * a.2)).max(wh / (h * a.3));
-        w > 0.0 && h > 0.0 && fill / whole > 1.005
-    }
-
-    fn set_crop(&mut self, m: u8) {
-        self.crop = m;
-        self.look_for_bars();
-        self.layout_video();
-        self.say(match m {
-            0 => tr("whole"),
-            _ if self.area.is_some() && !self.can_crop() => tr("no_bars"),
-            1 => tr("crop_1"),
-            _ => tr("crop_2"),
-        });
-    }
-
-    /// Полосы ищем один раз на файл и только если обрезка включена.
-    fn look_for_bars(&mut self) {
-        if self.crop == 0 || self.area.is_some() || self.looking || self.kind != Kind::Video || !self.has_video {
-            return;
-        }
-        let Some(p) = self.path.clone() else { return };
-        self.looking = true;
-        let (id, d) = (self.id, self.duration());
-        self.spawn(move || Msg::Bars { id, area: ff::bars(&p, d) });
-    }
-
-    fn layout_video(&self) {
-        if let Engine::Mf(m) = &self.engine
-            && m.size.0 > 0
-            && m.size.1 > 0
-        {
-            let (x, y, w, h) = self.fitted(m.size.0 as f32, m.size.1 as f32);
-            m.set_size(w as i32, h as i32);
-            self.g.place_video(x, y);
-        }
-    }
-
     // ---------- управление ----------
 
     fn gain(&self) -> f32 {
@@ -2801,6 +2206,7 @@ impl App {
     }
 
     fn play(&mut self) {
+        self.coming = None;
         if self.ended {
             // Начнётся сначала, а это всегда раньше конца фрагмента.
             self.ab_in = matches!(self.ab, Some((_, Some(_))));
@@ -2821,6 +2227,7 @@ impl App {
             self.fade_to(1.0);
         }
         self.arm_ab();
+        self.check_skip();
         self.keep_awake();
     }
 
@@ -2865,6 +2272,7 @@ impl App {
         }
         let t = t.clamp(0.0, (d - 0.05).max(0.0));
         self.ended = false;
+        self.coming = None;
         self.seek_to = Some(t);
         // Перемотали за конец фрагмента: значит, хотят смотреть дальше.
         self.ab_in = self.ab.and_then(|x| x.1).is_some_and(|b| t < b);
@@ -2923,7 +2331,14 @@ impl App {
     }
 
     fn set_rate(&mut self, i: usize) {
-        self.rate = i.min(SPEEDS.len() - 1);
+        self.hold = None;
+        let n = i.min(SPEEDS.len() - 1);
+        self.note_series(|s| s.rate = (n != 2).then_some(n));
+        self.turn_rate(n);
+    }
+
+    fn turn_rate(&mut self, i: usize) {
+        self.rate = i;
         let r = SPEEDS[self.rate];
         match &mut self.engine {
             Engine::Mf(m) => m.set_rate(r),
@@ -2967,6 +2382,62 @@ impl App {
             self.awake = on;
             unsafe { SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }) };
         }
+        self.arm_shell();
+    }
+
+    /// Панель задач и системная панель подождут: сначала сам файл.
+    fn arm_shell(&self) {
+        unsafe { SetTimer(Some(self.hwnd), T_SHELL, 700, None) };
+    }
+
+    /// Проводник перезапустился: кнопки надо поставить заново.
+    pub fn reshell(&mut self) {
+        self.shell = None;
+        self.arm_shell();
+    }
+
+    fn update_shell(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), T_SHELL);
+        }
+        if !self.is_media() || self.anim || !self.ready && self.shell.is_none() {
+            // Для фото кнопки не нужны.
+            self.shell = None;
+            return;
+        }
+        let on = self.opts[set::PANEL] == 1;
+        let hwnd = self.hwnd;
+        let s = self.shell.get_or_insert_with(|| shell::Shell::new(hwnd, on));
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).unwrap_or_default().to_string_lossy();
+        let title = if self.tags.title.is_empty() { &*stem } else { &self.tags.title };
+        s.show(self.playing, title, &self.tags.artist, self.kind == Kind::Video);
+    }
+
+    /// Кнопка на панели задач (toggle) или в системной панели.
+    pub fn remote(&mut self, id: usize, toggle: bool) {
+        if !toggle && !self.first_way(true) {
+            return;
+        }
+        match id {
+            shell::PREV => self.go(-1),
+            shell::NEXT => self.go(1),
+            shell::PLAY if toggle || !self.playing => self.toggle(),
+            shell::PAUSE | shell::STOP if self.playing => self.toggle(),
+            _ => {}
+        }
+    }
+
+    pub fn one_screen(&mut self) {
+        self.say(tr("one_screen"));
+    }
+
+    /// false: это же нажатие только что пришло другим путём.
+    fn first_way(&mut self, panel: bool) -> bool {
+        if self.remote_at.is_some_and(|(p, t)| p != panel && t.elapsed().as_millis() < 300) {
+            return false;
+        }
+        self.remote_at = Some((panel, Instant::now()));
+        true
     }
 
     pub fn save_config(&mut self) {
@@ -2993,555 +2464,45 @@ impl App {
             c.max = self.maximized;
         }
         c.save();
+        self.keep_queue();
         self.note_visited();
+        self.shell = None;
         self.stop();
     }
 
-    // ---------- просмотр фото ----------
+    // ---------- окно и таймеры ----------
 
-    pub fn shown_size(&self) -> (f32, f32) {
-        let Some(p) = &self.photo else { return (1.0, 1.0) };
-        let swap = (p.orient >= 5) != (self.turns % 2 == 1);
-        if swap { (p.size.1, p.size.0) } else { p.size }
-    }
-
-    fn fit_view(&self) -> View {
-        let (w, h) = self.shown_size();
-        let k = (self.g.w as f32 / w).min(self.g.h as f32 / h).min(1.0);
-        View { k, x: 0.0, y: 0.0 }
-    }
-
-    fn clamp_view(&self, mut v: View) -> View {
-        let (w, h) = self.shown_size();
-        let mx = ((w * v.k - self.g.w as f32) / 2.0).max(0.0);
-        let my = ((h * v.k - self.g.h as f32) / 2.0).max(0.0);
-        v.x = v.x.clamp(-mx, mx);
-        v.y = v.y.clamp(-my, my);
-        v
-    }
-
-    fn zoom(&mut self, factor: f32, at: Option<(f32, f32)>) {
-        if self.photo.is_some() {
-            let k = (self.target.k * factor).clamp(self.fit_view().k, 40.0);
-            self.zoom_to(k, at);
+    fn show_engine(&mut self, on: bool) {
+        match &mut self.engine {
+            Engine::Ff(f) => f.show(on),
+            Engine::Mf(m) => m.show(on),
+            Engine::None => {}
         }
     }
 
-    fn zoom_to(&mut self, k: f32, at: Option<(f32, f32)>) {
-        let t = self.target;
-        let (cx, cy) = at.map_or((0.0, 0.0), |(x, y)| (x - self.g.w as f32 / 2.0, y - self.g.h as f32 / 2.0));
-        let r = k / t.k;
-        self.target = self.clamp_view(View { k, x: cx - (cx - t.x) * r, y: cy - (cy - t.y) * r });
-        self.fit = k <= self.fit_view().k * 1.001;
-        self.need_full();
-        self.poke();
-    }
-
-    /// Фото хранится в размере окна; крупнее читаем, только когда этого уже не хватает.
-    fn need_full(&mut self) {
-        if let Some(p) = &self.photo
-            && !p.full
-            && !self.loading_full
-            && p.size.0 * self.target.k > unsafe { p.bmp.GetPixelSize() }.width as f32 + 2.0
-        {
-            let fit = if self.fit { self.photo_box() } else { image::FULL };
-            self.loading_full = true;
-            self.request(p.path.clone(), fit);
-        } else if self.oversized() {
-            // Вернулись к обычному виду: если не приблизят снова, оригинал отпустим.
-            unsafe { SetTimer(Some(self.hwnd), T_REST, 3000, None) };
+    /// Окно свернули или вернули.
+    pub fn set_away(&mut self, on: bool) {
+        if on == self.away {
+            return;
         }
-    }
-
-    /// Окно со стороны неповёрнутого фото.
-    fn photo_box(&self) -> (u32, u32) {
-        let (w, h) = (self.g.w, self.g.h);
-        if self.turns % 2 == 0 { (w, h) } else { (h, w) }
-    }
-
-    /// В памяти оригинал больше 32 МБ, а показан он целиком в окне.
-    fn oversized(&self) -> bool {
-        self.fit
-            && !self.loading_full
-            && self.photo.as_ref().is_some_and(|p| {
-                let s = unsafe { p.bmp.GetPixelSize() };
-                p.gif.is_none() && !is_svg(&p.path) && s.width as u64 * s.height as u64 > 8 << 20 && p.size.0 * self.target.k < s.width as f32 * 0.7
-            })
-    }
-
-    /// Буферы интерфейса освободим, если он долго не понадобится.
-    pub fn free_later(&self) {
-        unsafe { SetTimer(Some(self.hwnd), T_FREE, 15000, None) };
-    }
-
-    fn rotate(&mut self) {
-        if self.photo.is_some() {
-            self.turns = (self.turns + 1) % 4;
-            self.fit = true;
-            self.view = self.fit_view();
-            self.target = self.view;
-            self.need_full();
-            self.poke();
+        (self.away, self.rested) = (on, false);
+        unsafe {
+            if on {
+                // Не сразу: окно могли свернуть на миг.
+                SetTimer(Some(self.hwnd), T_AWAY, 1500, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), T_AWAY);
+                if self.photo.as_ref().is_some_and(|p| p.gif.is_some()) {
+                    SetTimer(Some(self.hwnd), T_GIF, 10, None);
+                }
+            }
         }
-    }
-
-    fn toggle_fit(&mut self, at: Option<(f32, f32)>) {
-        if self.fit {
-            self.zoom_to(if self.target.k < 1.0 { 1.0 } else { 2.0 }, at)
-        } else {
-            self.zoom_to(self.fit_view().k, None)
+        if !on {
+            self.show_engine(true);
+            self.dirty = true;
         }
-    }
-
-    // ---------- ввод ----------
-
-    fn dip(&self, x: i32, y: i32) -> (f32, f32) {
-        let k = 96.0 / self.g.dpi;
-        (x as f32 * k, y as f32 * k)
-    }
-    pub fn size(&self) -> (f32, f32) {
-        self.dip(self.g.w as i32, self.g.h as i32)
-    }
-
-    /// Пользователь что-то сделал: показать панель.
-    fn poke(&mut self) {
-        self.moved = Instant::now();
-        self.dirty = true;
         self.tick();
     }
-
-    fn hit(&self, x: f32, y: f32) -> Option<Id> {
-        self.layout().into_iter().find(|b| b.1.has(x, y)).map(|b| b.0)
-    }
-
-    pub fn nc_hit(&mut self, x: i32, y: i32) -> u32 {
-        if self.full {
-            return HTCLIENT;
-        }
-        let (dx, dy) = self.dip(x, y);
-        match self.hit(dx, dy) {
-            Some(Id::Min) => return HTMINBUTTON,
-            Some(Id::Max) => return HTMAXBUTTON,
-            Some(Id::Close) => return HTCLOSE,
-            Some(_) => return HTCLIENT,
-            None => {}
-        }
-        if dy < 5.0 && !self.maximized {
-            HTTOP
-        } else if dy < TITLE_H {
-            HTCAPTION
-        } else {
-            HTCLIENT
-        }
-    }
-
-    pub fn mouse_move(&mut self, x: i32, y: i32) {
-        if (x, y) == self.raw && self.inside {
-            return; // Windows шлёт ложные движения при смене слоёв
-        }
-        self.raw = (x, y);
-        self.inside = true;
-        let (dx, dy) = self.dip(x, y);
-        self.mouse = (dx, dy);
-        match self.drag {
-            Some(Drag::Seek) => {
-                let t = self.seek_at(dx);
-                self.seek(t, true);
-            }
-            Some(Drag::Volume) => {
-                let v = self.volume_at(dx);
-                self.set_volume(v);
-            }
-            Some(Drag::Pan(px, py)) => {
-                let (fx, fy) = (x as f32, y as f32);
-                let t = View { x: self.target.x + fx - px, y: self.target.y + fy - py, ..self.target };
-                self.target = self.clamp_view(t);
-                self.view = self.target;
-                self.drag = Some(Drag::Pan(fx, fy));
-            }
-            Some(Drag::Row(_)) => {}
-            None => {
-                if let Some(Id::Row(n)) = self.press
-                    && (dy - self.press_at.1).abs() > 6.0
-                    && let Some(Item::File(k)) = self.items().get(n as usize)
-                {
-                    self.drag = Some(Drag::Row(*k));
-                }
-            }
-        }
-        let was = self.hover;
-        self.hover = self.hit(dx, dy);
-        if was == Some(Id::Seek) && self.hover != was {
-            self.drop_look_later();
-        }
-        self.update_look();
-        self.poke();
-    }
-
-    pub fn mouse_leave(&mut self) {
-        self.inside = false;
-        if self.hover.take() == Some(Id::Seek) {
-            self.drop_look_later();
-        }
-        self.look.shown = None;
-        self.mouse = (-1.0, -1.0);
-        self.dirty = true;
-    }
-
-    fn rect_of(&self, id: Id) -> R {
-        self.layout().into_iter().find(|b| b.0 == id).map_or(R::default(), |b| b.1)
-    }
-    pub fn seek_at(&self, x: f32) -> f64 {
-        let r = self.rect_of(Id::Seek);
-        ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64 * self.duration()
-    }
-    fn volume_at(&self, x: f32) -> f32 {
-        let r = self.rect_of(Id::Volume);
-        ((x - r.x - 6.0) / (r.w - 12.0).max(1.0)).clamp(0.0, 1.0)
-    }
-
-    pub fn mouse_down(&mut self, x: i32, y: i32, dbl: bool) {
-        let (dx, dy) = self.dip(x, y);
-        self.mouse = (dx, dy);
-        self.grab = None;
-        self.poke();
-        if self.ask.take().is_some() {
-            // Щелчок только закрывает окошко.
-            (self.press, self.body) = (None, false);
-            return;
-        }
-        (self.press, self.press_at) = (self.hit(dx, dy), (dx, dy));
-        if self.settings.is_some() && self.press.is_none() {
-            // Щелчок мимо окна настроек закрывает его.
-            self.settings = None;
-            return;
-        }
-        if self.menu && !matches!(self.press, Some(Id::Row(_) | Id::Adj(..) | Id::Blank | Id::Tracks | Id::List | Id::Drop(_) | Id::ListAdd | Id::ListSave)) {
-            // Щелчок мимо меню только закрывает его.
-            self.menu = false;
-            self.press = None;
-            return;
-        }
-        // Отклик виден сразу, даже при очень коротком щелчке.
-        if let Some(id) = self.press {
-            self.fx.retain(|f| f.0 != id);
-            self.fx.push((id, 1.0, 1.0));
-        }
-        match self.press {
-            Some(Id::Seek) => {
-                self.drag = Some(Drag::Seek);
-                let t = self.seek_at(dx);
-                self.seek(t, true);
-            }
-            Some(Id::Volume) => {
-                self.drag = Some(Drag::Volume);
-                let v = self.volume_at(dx);
-                self.set_volume(v);
-            }
-            Some(_) => {}
-            None if self.panel().is_some_and(|p| p.has(dx, dy)) => {}
-            None if dbl => {
-                if self.photo.is_some() {
-                    self.toggle_fit(Some((x as f32, y as f32)));
-                } else if self.is_media() {
-                    // Первый щелчок уже переключил паузу: возвращаем.
-                    self.toggle();
-                    self.set_full(!self.full);
-                }
-            }
-            None if self.photo.is_some() => self.drag = Some(Drag::Pan(x as f32, y as f32)),
-            None => self.body = true,
-        }
-    }
-
-    pub fn mouse_up(&mut self, x: i32, y: i32) {
-        let (dx, dy) = self.dip(x, y);
-        let body = std::mem::take(&mut self.body);
-        let press = self.press.take();
-        match self.drag.take() {
-            Some(Drag::Seek) => {
-                let t = self.seek_at(dx);
-                self.seek(t, false);
-            }
-            Some(Drag::Row(n)) => self.move_row(n),
-            Some(_) => {}
-            None => {
-                let hit = self.hit(dx, dy);
-                if let Some(id) = press.filter(|p| Some(*p) == hit) {
-                    self.click(id);
-                } else if body && self.is_media() {
-                    self.toggle();
-                }
-            }
-        }
-        self.dirty = true;
-    }
-
-    pub fn capture_lost(&mut self) {
-        self.drag = None;
-        self.press = None;
-        self.body = false;
-        self.dirty = true;
-    }
-
-    fn click(&mut self, id: Id) {
-        match id {
-            Id::Mute => {
-                self.muted = !self.muted;
-                self.apply_volume();
-            }
-            Id::Prev => self.go(-1),
-            Id::Next => self.go(1),
-            Id::Play => self.toggle(),
-            Id::Speed => self.set_rate((self.rate + 1) % SPEEDS.len()),
-            Id::Loop => self.run(Cmd::Loop),
-            Id::Ab => self.mark_ab(),
-            Id::Sleep => self.set_sleep((self.sleep + 1) % (set::SLEEP_END + 1)),
-            Id::Clock => self.set_opt(set::LEFT, 1 - self.opts[set::LEFT]),
-            Id::Full => self.set_full(!self.full),
-            Id::Crop => self.set_crop((self.crop + 1) % 3),
-            Id::Chapter => self.go_chapter(1),
-            Id::Pick(n) => self.pick_lang(n as usize),
-            Id::More => self.open_settings(0),
-            Id::Tab(n) => self.open_settings(n),
-            Id::Shut => self.settings = None,
-            Id::Set(n) => self.set_line(n, 0),
-            Id::SetBy(n, d) => self.set_line(n, d as i32),
-            Id::Tracks => {
-                self.menu &= self.menu_at.is_none();
-                self.show_page(Page::Tracks);
-            }
-            Id::Recent(n) => self.open_recent(n as usize),
-            Id::List => {
-                self.menu &= self.menu_at.is_none();
-                self.show_page(Page::List);
-            }
-            Id::ListAdd => self.acts.push(Act::OpenDialog { add: true }),
-            Id::ListSave => self.acts.push(Act::SaveList),
-            Id::Drop(n) => {
-                if let Some(Item::File(k)) = self.items().get(n as usize) {
-                    self.drop_row(*k);
-                }
-            }
-            Id::Adj(k, d) => self.adjust(k, d as i32),
-            Id::Row(n) => {
-                // Список зависит от того, какое меню открыто: берём пункт до закрытия.
-                match self.items().get(n as usize).copied() {
-                    // Быстрые настройки меню не закрывают; щелчок по строке с «−» и «+» возвращает как было.
-                    Some(Item::Step(k)) => self.adjust(k, 0),
-                    Some(Item::Do(c @ (Cmd::Loop | Cmd::Top | Cmd::Recent | Cmd::Sound))) => self.run(c),
-                    // Заголовок списка.
-                    Some(Item::Head(_) | Item::ListHead) => {}
-                    it => {
-                        self.menu = false;
-                        if let Some(it) = it {
-                            self.pick(it);
-                        }
-                    }
-                }
-            }
-            Id::Blank => {}
-            Id::Back => self.skip(-set::SKIP_S[self.opts[set::SKIP] as usize]),
-            Id::Forward => self.skip(set::SKIP_S[self.opts[set::SKIP] as usize]),
-            Id::ZoomLabel => self.toggle_fit(None),
-            Id::Rotate => self.rotate(),
-            Id::Open => self.acts.push(Act::OpenDialog { add: false }),
-            // Кнопки окна обрабатывает WM_NCLBUTTONUP, ползунки — перетаскивание.
-            Id::Min | Id::Max | Id::Close | Id::Seek | Id::Volume => {}
-        }
-        self.dirty = true;
-    }
-
-    pub fn wheel(&mut self, x: i32, y: i32, d: f32) {
-        if self.menu || self.settings.is_some() {
-            let max = match self.settings {
-                Some(t) => TABS[t as usize].lines.len().saturating_sub(self.lines_fit()),
-                None => self.items().len().saturating_sub(self.rows_fit()),
-            };
-            // Клавиш много, а строки там низкие.
-            let step = if matches!(self.settings, Some(set::KEYS | set::LANGUAGE)) { 3 } else { 1 };
-            self.scroll = (self.scroll as i32 - d.signum() as i32 * step).clamp(0, max as i32) as usize;
-            self.dirty = true;
-        } else if self.is_media() {
-            let v = self.volume + d * 0.05;
-            self.set_volume(v);
-        } else if self.opts[set::WHEEL] == 1 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 {
-            // Тачпад крутит по чуть-чуть: листаем, когда набралось целое деление.
-            self.flip += d;
-            if self.flip.abs() >= 1.0 {
-                self.go(-self.flip.signum() as i32);
-                self.flip = 0.0;
-            }
-        } else {
-            self.zoom(1.2f32.powf(d), Some((x as f32, y as f32)));
-        }
-    }
-
-    pub fn key(&mut self, k: VIRTUAL_KEY, ctrl: bool, shift: bool, repeat: bool) {
-        if let Some(n) = self.picking {
-            return self.pick_key(n, k, repeat);
-        }
-        if self.ask.is_some() {
-            return self.ask_key(k, repeat);
-        }
-        let code = k.0 | if ctrl { keys::CTRL } else { 0 } | if shift { keys::SHIFT } else { 0 };
-        if let Some(i) = self.grab {
-            return if repeat { () } else { self.rebind(i, code) };
-        }
-        let what = keys::find(&self.keys, code);
-        if self.settings.is_some() {
-            if !repeat && (k == VK_ESCAPE || what == Some(Do::Settings)) {
-                self.settings = None;
-                self.dirty = true;
-                return;
-            }
-            // Случайная клавиша не должна удалить или переключить файл под окном настроек.
-            if !matches!(what, Some(Do::Pause | Do::Louder | Do::Quieter | Do::Mute | Do::Full | Do::Stats)) {
-                return;
-            }
-            self.dirty = true;
-        }
-        if let Some(d) = what {
-            return self.hotkey(d, repeat);
-        }
-        // Постоянные клавиши.
-        match k {
-            VK_ESCAPE if self.menu => {
-                self.menu = false;
-                self.dirty = true;
-            }
-            VK_ESCAPE => self.set_full(false),
-            VK_F11 | VK_RETURN if !repeat => self.set_full(!self.full),
-            VK_O if ctrl && !repeat => self.hotkey(Do::Open, repeat),
-            VK_LEFT if ctrl => self.go(-1),
-            VK_RIGHT if ctrl => self.go(1),
-            VK_OEM_PLUS | VK_ADD => self.zoom(1.25, None),
-            VK_OEM_MINUS | VK_SUBTRACT => self.zoom(0.8, None),
-            VK_NUMPAD0 => self.hotkey(Do::Fit, repeat),
-            VK_NUMPAD1 => self.hotkey(Do::Real, repeat),
-            _ => {}
-        }
-    }
-
-    fn hotkey(&mut self, what: Do, repeat: bool) {
-        let media = self.is_media();
-        let photo = self.photo.is_some();
-        match what {
-            // Эти можно держать нажатыми.
-            Do::Prev => self.go(-1),
-            Do::Next => self.go(1),
-            Do::Back | Do::Fwd => {
-                let d = if what == Do::Fwd { 1 } else { -1 };
-                if media {
-                    self.skip(set::ARROW_S[self.opts[set::ARROWS] as usize] * d as f64);
-                } else {
-                    self.go(d);
-                }
-            }
-            Do::Louder | Do::Quieter => {
-                let d = if what == Do::Louder { 1.0 } else { -1.0 };
-                if media {
-                    let v = self.volume + 0.05 * d;
-                    self.set_volume(v);
-                } else {
-                    self.zoom(1.2f32.powf(d), None);
-                }
-            }
-            Do::Fit if photo => self.zoom_to(self.fit_view().k, None),
-            Do::Real if photo => self.zoom_to(1.0, None),
-            Do::Rotate => self.rotate(),
-            Do::SubMinus => self.set_shift(1, -1.0),
-            Do::SubPlus => self.set_shift(1, 1.0),
-            Do::SoundMinus => self.set_shift(0, -1.0),
-            Do::SoundPlus => self.set_shift(0, 1.0),
-            Do::FrameBack if media => self.step(-1.0),
-            Do::FrameFwd if media => self.step(1.0),
-            Do::Slower if media => self.set_rate(self.rate.saturating_sub(1)),
-            Do::Faster if media => self.set_rate(self.rate + 1),
-            Do::Home if media => self.seek(0.0, false),
-            Do::Pause if !media => self.go(1),
-            // В открытой очереди Delete убирает строку, а не файл с диска.
-            Do::Delete if self.menu && self.page == Page::List => {
-                if let Some(Id::Row(n) | Id::Drop(n)) = self.hover
-                    && let Some(Item::File(k)) = self.items().get(n as usize)
-                {
-                    self.drop_row(*k);
-                }
-            }
-            _ if repeat => {}
-            Do::Pause => self.toggle(),
-            Do::Settings => self.open_settings(0),
-            Do::Stats => self.toggle_stats(),
-            Do::ChapNext => self.go_chapter(1),
-            Do::ChapPrev => self.go_chapter(-1),
-            Do::Open => self.acts.push(Act::OpenDialog { add: false }),
-            Do::List if self.path.is_some() && self.error.is_none() => self.show_page(Page::List),
-            Do::Close => self.acts.push(Act::Close),
-            Do::Full => self.set_full(!self.full),
-            Do::Device => self.show_page(Page::Sound),
-            Do::Goto => self.open_ask(),
-            Do::Recent => self.show_page(Page::Recent),
-            Do::Last => self.open_last(),
-            Do::Mute if media => self.click(Id::Mute),
-            Do::Loop if media => self.click(Id::Loop),
-            Do::Ab if media => self.mark_ab(),
-            Do::Sleep if self.can_adjust(set::SLEEP) => self.set_sleep((self.sleep + 1) % (set::SLEEP_END + 1)),
-            Do::Crop if self.kind == Kind::Video && self.has_video => self.click(Id::Crop),
-            Do::Subs if !self.subs.is_empty() => {
-                let n = self.sub.map_or(0, |n| n + 1);
-                self.pick(if n < self.subs.len() { Item::Sub(n) } else { Item::NoSubs });
-            }
-            Do::Audio if self.audios.len() > 1 => self.pick(Item::Audio((self.audio + 1) % self.audios.len())),
-            Do::Shot if self.has_video => self.pick(Item::Do(Cmd::Shot)),
-            Do::Top => self.pick(Item::Do(Cmd::Top)),
-            Do::Delete if self.drag.is_none() => self.pick(Item::Do(Cmd::Delete)),
-            _ => {}
-        }
-    }
-
-    /// Нажали клавишу, пока строка в настройках её ждёт.
-    fn rebind(&mut self, i: usize, code: u16) {
-        self.dirty = true;
-        self.note.clear();
-        let new = match VIRTUAL_KEY(code & 0xFF) {
-            VK_ESCAPE => return self.grab = None,
-            VK_BACK => 0,
-            // Ctrl и Shift сами по себе: ждём саму клавишу.
-            _ if !keys::allowed(code) => return,
-            _ => code,
-        };
-        self.grab = None;
-        if let Some(n) = keys::assign(&mut self.keys, i, new) {
-            self.note = trf("unbound", &[&keys::name(new), &tr(keys::BINDS[n].name)]);
-        }
-        self.save_keys();
-    }
-
-    fn save_keys(&self) {
-        let mut c = Config::load();
-        c.keys = self.keys;
-        c.save();
-    }
-
-    /// Подсказка с нынешними клавишами вместо {имён}.
-    pub fn with_keys(&self, s: &str) -> String {
-        keys::fill(&self.keys, s)
-    }
-
-    pub fn media_key(&mut self, code: u32) -> bool {
-        // Коды APPCOMMAND_MEDIA_* из winuser.h.
-        match code {
-            14 => self.toggle(),
-            46 if !self.playing => self.toggle(),
-            47 | 13 if self.playing => self.toggle(),
-            11 => self.go(1),
-            12 => self.go(-1),
-            _ => return false,
-        }
-        true
-    }
-
-    // ---------- окно и таймеры ----------
 
     pub fn resized(&mut self, w: u32, h: u32, max: bool) {
         self.maximized = max;
@@ -3591,7 +2552,7 @@ impl App {
     /// Кнопки не прячем: стартовый экран, ошибка, музыка. На паузе прячем,
     /// чтобы кадр можно было рассмотреть.
     fn ui_pinned(&self) -> bool {
-        self.path.is_none() || self.error.is_some() || self.kind == Kind::Audio || self.drag.is_some() || self.menu || self.ask.is_some() || self.settings.is_some()
+        self.path.is_none() || self.error.is_some() || self.kind == Kind::Audio || self.drag.is_some() || self.menu || self.ask.is_some() || self.naming.is_some() || self.settings.is_some()
     }
 
     pub fn ui_wanted(&self) -> bool {
@@ -3602,13 +2563,15 @@ impl App {
     }
 
     pub fn toast_alpha(&self) -> f32 {
-        self.toast.as_ref().map_or(0.0, |t| ((1.3 - t.1.elapsed().as_secs_f32()) / 0.2).clamp(0.0, 1.0))
+        // Длинное сообщение держим дольше, чтобы его успели прочитать; иероглиф читается за две буквы.
+        let long = |s: &str| s.chars().map(|c| if c >= '\u{1100}' { 2.0 } else { 1.0f32 }).sum::<f32>();
+        self.toast.as_ref().map_or(0.0, |t| ((1.3 + ((long(&t.0) - 16.0) * 0.06).clamp(0.0, 3.2) - t.1.elapsed().as_secs_f32()) / 0.2).clamp(0.0, 1.0))
     }
 
     /// Таймер живёт, только пока на экране есть что обновлять.
     pub fn tick(&mut self) {
         // Надписи в ASS бывают привязаны к отдельным кадрам.
-        let subs = if self.cues.is_empty() || !self.playing { 0 } else if self.painter.is_some() { 30 } else { 80 };
+        let subs = if (self.cues.is_empty() && self.cues2.is_empty()) || !self.playing || self.away { 0 } else if self.painter.is_some() || matches!(self.cues, Lines::Pics(_)) { 30 } else { 80 };
         if subs != self.sub_timer {
             self.sub_timer = subs;
             unsafe {
@@ -3622,7 +2585,7 @@ impl App {
         let shown = self.alpha > 0.0 || self.ui_wanted();
         let hiding = shown && !self.ui_pinned();
         let clock = shown && self.playing && self.is_media();
-        let want = hiding || clock || self.toast.is_some() || self.stats.is_some();
+        let want = !self.away && (hiding || clock || self.toast.is_some() || self.stats.is_some());
         if want != self.ticking {
             self.ticking = want;
             unsafe {
@@ -3679,6 +2642,15 @@ impl App {
                 }
                 self.sync_sound();
             }
+            T_AWAY => {
+                // Повторяем, пока окно свёрнуто: следующий файл тоже начнётся без зрителя.
+                self.show_engine(false);
+                if !self.rested {
+                    self.rested = true;
+                    self.g.trim();
+                    crate::gfx::compact();
+                }
+            }
             T_FREE => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), T_FREE);
@@ -3694,6 +2666,17 @@ impl App {
                 }
             }
             T_AB => self.check_ab(),
+            T_SKIP => self.check_skip(),
+            T_LEAVE => self.check_leave(),
+            T_KEEP => {
+                if self.playing {
+                    self.remember_place();
+                    self.keep_queue();
+                }
+            }
+            T_NEXT => self.check_next(),
+            T_HOLD => self.check_hold(),
+            T_SHELL => self.update_shell(),
             T_SLEEP => self.check_sleep(),
             T_SHIFT => {
                 unsafe {
@@ -3704,6 +2687,9 @@ impl App {
             T_SUB => self.dirty |= self.update_sub_text(),
             T_GIF => {
                 let _ = unsafe { KillTimer(Some(self.hwnd), T_GIF) };
+                if self.away {
+                    return;
+                }
                 if let Some(p) = &mut self.photo
                     && let Some(g) = &mut p.gif
                     && let Ok(ms) = g.step()
@@ -3730,6 +2716,7 @@ impl App {
         self.stop();
         self.photo = None;
         self.art = None;
+        self.pic = None;
         self.ctx = None;
         self.g.release_target();
         match Gfx::new(self.hwnd, w, h, dpi) {
@@ -3748,6 +2735,20 @@ impl App {
         }
     }
 }
+
+/// Самая похожая дорожка; из одинаковых первая.
+fn alike<'a>(all: impl Iterator<Item = &'a Label>, want: &Label) -> Option<usize> {
+    let mut best = None;
+    for (i, l) in all.enumerate() {
+        if let Some(k) = l.like(want).filter(|k| best.is_none_or(|b: (u32, usize)| *k > b.0)) {
+            best = Some((k, i));
+        }
+    }
+    best.map(|b| b.1)
+}
+
+/// Пометка сообщений о второй дорожке субтитров.
+const SECOND: u32 = 1 << 31;
 
 /// Временная папка для шрифтов из видео; у каждого файла своя.
 fn font_dir(id: u32) -> PathBuf {

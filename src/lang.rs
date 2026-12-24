@@ -155,6 +155,11 @@ fn track_name(n: usize) -> Option<&'static str> {
     tr("langs").split('|').nth(n)
 }
 
+/// Код языка дорожки по номеру.
+pub fn track_code(n: usize) -> &'static str {
+    TRACKS[n].split(' ').next().unwrap_or("")
+}
+
 /// Номер языка дорожки в TRACKS: от языка плеера он не зависит.
 pub fn track_no(code: &str) -> Option<usize> {
     let code = code.to_ascii_lowercase();
@@ -200,6 +205,37 @@ impl Label {
             _ if has("default") => 0,
             _ => 1,
         }
+    }
+
+    /// Насколько дорожка похожа на выбранную раньше в другом файле: по языку, виду и команде озвучки.
+    /// Порядок дорожек значения не имеет. None: не похожа.
+    pub fn like(&self, want: &Label) -> Option<u32> {
+        if self == want {
+            return Some(1000);
+        }
+        let words = |l: &Label| -> Vec<String> {
+            let s = l.text.to_lowercase();
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1).map(str::to_string).collect()
+        };
+        let (a, b) = (words(self), words(want));
+        // Вид: полный перевод, надписи, для глухих, комментарии.
+        let sort = |v: &[String], l: &Label| (l.rank(), v.iter().any(|w| w.starts_with("comment") || w.starts_with("коммент")));
+        if sort(&a, self) != sort(&b, want) {
+            return None;
+        }
+        let known = |w: &&String| b.contains(w);
+        let common = a.iter().filter(known).count();
+        let same = match (self.lang, want.lang) {
+            (Some(x), Some(y)) if x != y => return None,
+            (Some(_), Some(_)) => 100,
+            _ => 0,
+        };
+        // Команда важнее языка из файла: его часто забывают указать.
+        let team = if common > 0 { 50 + 100 * common as u32 / a.len().max(b.len()) as u32 } else { 0 };
+        // Обе без названия: сойдёт порядковый номер.
+        let blank = if a.is_empty() && b.is_empty() && self.n == want.n { 20 } else { 0 };
+        let near = if self.near == want.near { 10 } else { 0 };
+        (same + team + blank > 0).then_some(same + team + blank + near)
     }
 
     /// Язык назван словом в названии дорожки, на любом из языков плеера.
@@ -267,14 +303,14 @@ mod tests {
     fn used() -> Vec<String> {
         let mut v = vec![];
         for f in std::fs::read_dir("src").unwrap() {
-            let s = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            let Ok(s) = std::fs::read_to_string(f.unwrap().path()) else { continue };
             for call in ["tr(\"", "trf(\""] {
                 // Не часть более длинного имени вроде «attr(».
                 let own = |at: usize| !s[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
                 v.extend(s.match_indices(call).filter(|m| own(m.0)).filter_map(|m| s[m.0 + call.len()..].split('"').next()).filter(|x| !x.contains(['\\', '{', ')'])).map(str::to_string));
             }
         }
-        for o in &crate::settings::OPTS {
+        for o in crate::settings::OPTS.iter().take(crate::settings::MY) {
             v.push(o.name.into());
             v.extend((!o.hint.is_empty()).then(|| o.hint.to_string()));
             v.extend(o.vals.iter().filter(|s| s.chars().all(|c| c.is_ascii_lowercase() || c == '_')).map(|s| s.to_string()));
@@ -328,5 +364,18 @@ mod tests {
         assert_eq!((tag("pt-BR"), tag("de-AT"), tag("zh-CN"), tag("zh-TW"), tag("zh-Hant-HK")), (Some("pt"), Some("de"), Some("zh-Hans"), Some("zh-Hant"), Some("zh-Hant")));
         assert_eq!((track("rus"), track("PT-br"), track("english"), track("qqq")), (Some("Russian"), Some("Portuguese"), Some("English"), None));
         assert_eq!(dec("29.97 fps, a.b 1.5×"), "29.97 fps, a.b 1.5×");
+    }
+    #[test]
+    fn matches_tracks() {
+        let l = |lang: Option<usize>, text: &str, n: usize| Label { near: false, lang, text: text.into(), n };
+        let pick = |want: &Label, all: &[Label]| all.iter().enumerate().filter_map(|(i, l)| Some((l.like(want)?, i))).max_by_key(|x| (x.0, usize::MAX - x.1)).map(|x| x.1);
+        let all = [l(Some(2), "Original", 1), l(Some(0), "MVO AniLibria", 2), l(Some(0), "Dub SHIZA Project", 3), l(Some(0), "Forced", 4), l(None, "AniDUB", 5)];
+        assert_eq!(pick(&l(Some(0), "SHIZA", 1), &all), Some(2));
+        assert_eq!(pick(&l(Some(0), "AniLibria.TV", 7), &all), Some(1));
+        assert_eq!(pick(&l(Some(0), "LostFilm", 1), &all), Some(1));
+        assert_eq!(pick(&l(Some(0), "AniDUB", 1), &all), Some(4));
+        assert_eq!(pick(&l(Some(0), "надписи", 1), &all), Some(3));
+        assert_eq!(pick(&l(Some(1), "English", 2), &all), None);
+        assert_eq!(pick(&l(None, "", 2), &[l(None, "", 1), l(None, "", 2)]), Some(1));
     }
 }

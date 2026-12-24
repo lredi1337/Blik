@@ -1,0 +1,56 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+      # A tag must name the version that is being built.
+      - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $v = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"').Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, Cargo.toml $v" }
+      # Runs the tests, builds blik.exe and the Lite archive, counts SHA-256.
+      - name: Test and build
+        shell: powershell
+        run: .\tools\release.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: blik
+          path: dist/
+          if-no-files-found: error
+
+  # A tag makes a draft: nothing is public until the author presses Publish.
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: blik
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "Blik ${GITHUB_REF_NAME#v}" $([[ $GITHUB_REF_NAME == *-* ]] && echo --prerelease) --notes "See CHANGELOG.md"

@@ -1,6 +1,9 @@
 //! Основной движок: Media Foundation. Видео декодирует GPU и выводит прямо в DWM,
 //! минуя наш код отрисовки.
 
+use crate::look::Show;
+use crate::own::Own;
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::Relaxed};
@@ -36,7 +39,8 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 /// Общие для всех файлов объекты; создаются при первом видео или аудио.
 pub struct Ctx {
-    factory: IMFMediaEngineClassFactory,
+    /// Готовый движок Windows: нужен редко, когда не справился свой.
+    factory: Option<IMFMediaEngineClassFactory>,
     /// Нужен только видео.
     manager: Option<IMFDXGIDeviceManager>,
 }
@@ -45,9 +49,15 @@ impl Ctx {
     pub fn new() -> Result<Ctx> {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let factory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Ctx { factory, manager: None })
+            Ok(Ctx { factory: None, manager: None })
         }
+    }
+
+    fn factory(&mut self) -> Result<&IMFMediaEngineClassFactory> {
+        if self.factory.is_none() {
+            self.factory = Some(unsafe { CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)? });
+        }
+        Ok(self.factory.as_ref().unwrap())
     }
 
     fn manager(&mut self, dev: &ID3D11Device) -> Result<&IMFDXGIDeviceManager> {
@@ -64,16 +74,172 @@ impl Ctx {
     }
 }
 
-pub struct Mf {
+/// Готовый движок Windows.
+struct Win {
     e: IMFMediaEngineEx,
     boost: Arc<AtomicU32>,
     delay: Arc<AtomicI32>,
+    size: (u32, u32),
+}
+
+enum Core {
+    Win(Win),
+    /// Команды приходят только из потока окна.
+    Own(RefCell<Own>),
+}
+
+/// Видео и музыка через системные декодеры: видео своим движком, остальное готовым.
+pub struct Mf {
+    core: Core,
     pub id: u32,
     pub size: (u32, u32),
 }
 
+/// Одна и та же команда любому из двух движков.
+macro_rules! both {
+    ($s:expr, $m:ident => $a:expr, $o:ident => $b:expr) => {
+        match &$s.core {
+            Core::Win($m) => $a,
+            #[allow(unused_mut)]
+            Core::Own(c) => {
+                let mut $o = c.borrow_mut();
+                $b
+            }
+        }
+    };
+}
+
 impl Mf {
-    pub fn open(ctx: &mut Ctx, dev: &ID3D11Device, hwnd: HWND, msg: u32, id: u32, path: &Path, audio_only: bool, delay: f64, device: Option<&str>) -> Result<Mf> {
+    /// own: своим движком.
+    pub fn open(ctx: &mut Ctx, dev: &ID3D11Device, hwnd: HWND, msg: u32, id: u32, path: &Path, own: bool, audio_only: bool, delay: f64, device: Option<&str>, eco: bool, look: Show) -> Result<Mf> {
+        let core = if own {
+            let screen = if audio_only { None } else { Some((ctx.manager(dev)?, dev)) };
+            Core::Own(RefCell::new(Own::open(screen, hwnd, msg, id, path, delay, look)?))
+        } else {
+            Core::Win(Win::open(ctx, dev, hwnd, msg, id, path, audio_only, delay, device, eco)?)
+        };
+        Ok(Mf { core, id, size: (0, 0) })
+    }
+    pub fn is_own(&self) -> bool {
+        matches!(self.core, Core::Own(_))
+    }
+    pub fn on_metadata(&mut self) {
+        self.size = match &mut self.core {
+            Core::Win(m) => {
+                m.on_metadata();
+                m.size
+            }
+            Core::Own(c) => {
+                let o = c.get_mut();
+                o.on_metadata();
+                o.size
+            }
+        }
+    }
+    pub fn has_video(&self) -> bool {
+        both!(self, m => m.has_video(), o => o.has_video())
+    }
+    /// Видео в HDR, и показать его таким можно.
+    pub fn is_hdr(&self) -> bool {
+        both!(self, _m => false, o => o.is_hdr())
+    }
+    pub fn has_audio(&self) -> bool {
+        both!(self, m => m.has_audio(), o => o.has_audio())
+    }
+    /// В файле есть звук, но Windows его не понимает.
+    pub fn is_dumb(&self) -> bool {
+        !self.has_audio() && both!(self, m => !m.audio_streams().is_empty(), o => o.has_unknown_sound())
+    }
+    pub fn audio_now(&self) -> Option<usize> {
+        both!(self, m => m.audio_now(), o => o.audio_now())
+    }
+    /// Включает дорожку n из total; false: Windows видит файл иначе, нужен ffmpeg.
+    pub fn select_audio(&self, n: usize, total: usize) -> bool {
+        both!(self, m => m.select_audio(n, total), o => o.select_audio(n, total))
+    }
+    /// Свой движок следит за устройством сам.
+    pub fn set_device(&self, id: &str) {
+        both!(self, m => m.set_device(id), _o => ())
+    }
+    /// Звуковое устройство пропало или сменилось.
+    pub fn resume_sound(&self) {
+        both!(self, _m => (), o => o.resume_sound())
+    }
+    /// Видно ли окно.
+    pub fn show(&self, on: bool) {
+        both!(self, _m => (), o => o.show(on))
+    }
+    pub fn swapchain(&self) -> Option<HANDLE> {
+        both!(self, m => m.swapchain(), o => o.swapchain())
+    }
+    pub fn set_eco(&self, on: bool) {
+        both!(self, m => m.set_eco(on), _o => ())
+    }
+    /// Яркость, цвет и резкость; готовый движок их менять не умеет.
+    pub fn set_look(&self, l: Show) {
+        both!(self, _m => (), o => o.set_look(l))
+    }
+    pub fn set_size(&self, w: i32, h: i32) {
+        both!(self, m => m.set_size(w, h), o => o.set_size(w, h))
+    }
+    pub fn play(&self) {
+        both!(self, m => m.play(), o => o.play())
+    }
+    pub fn pause(&self) {
+        both!(self, m => m.pause(), o => o.pause())
+    }
+    /// Следующий кадр на паузе.
+    pub fn back(&mut self) -> bool {
+        both!(self, _m => false, o => o.back())
+    }
+    pub fn step(&self) -> bool {
+        both!(self, m => m.step(), o => o.step())
+    }
+    pub fn pos(&self) -> f64 {
+        both!(self, m => m.pos(), o => o.pos())
+    }
+    pub fn duration(&self) -> f64 {
+        both!(self, m => m.duration(), o => o.duration())
+    }
+    /// Показано и пропущено кадров.
+    pub fn frames(&self) -> Option<(u32, u32)> {
+        both!(self, m => m.frames(), o => Some(o.frames()))
+    }
+    pub fn seeking(&self) -> bool {
+        both!(self, m => m.seeking(), o => o.seeking())
+    }
+    /// Готовит этот трек вслед за prev; false: без паузы не выйдет.
+    pub fn follow(&mut self, prev: &Mf) -> bool {
+        match (&mut self.core, &prev.core) {
+            (Core::Own(a), Core::Own(b)) => a.get_mut().follow(&b.borrow()),
+            _ => return false,
+        }
+        true
+    }
+    /// Звук уже перешёл на этот трек сам.
+    pub fn going(&self) -> bool {
+        both!(self, _m => false, o => o.going())
+    }
+    /// Доиграно до конца и с тех пор не перемотано.
+    pub fn over(&self) -> bool {
+        both!(self, m => unsafe { m.e.IsEnded().as_bool() }, o => o.over())
+    }
+    pub fn seek(&self, t: f64, fast: bool) {
+        both!(self, m => m.seek(t, fast), o => o.seek(t, fast))
+    }
+    pub fn set_delay(&self, d: f64) {
+        both!(self, m => m.set_delay(d), o => o.set_delay(d))
+    }
+    pub fn set_volume(&self, v: f32) {
+        both!(self, m => m.set_volume(v), o => o.set_volume(v))
+    }
+    pub fn set_rate(&self, r: f64) {
+        both!(self, m => m.set_rate(r), o => o.set_rate(r))
+    }
+}
+
+impl Win {
+    fn open(ctx: &mut Ctx, dev: &ID3D11Device, hwnd: HWND, msg: u32, id: u32, path: &Path, audio_only: bool, delay: f64, device: Option<&str>, eco: bool) -> Result<Win> {
         unsafe {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 3)?;
@@ -87,17 +253,20 @@ impl Mf {
                 attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, ctx.manager(dev)?)?;
                 attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
             }
-            let e: IMFMediaEngineEx = ctx.factory.CreateInstance(flags, &attrs)?.cast()?;
+            let e: IMFMediaEngineEx = ctx.factory()?.CreateInstance(flags, &attrs)?.cast()?;
             let boost = Arc::new(AtomicU32::new(1f32.to_bits()));
             // Необязательный: если формат звука не подошёл, играем без него.
             let delay = Arc::new(AtomicI32::new((delay * 1000.0).round() as i32));
             let _ = e.InsertAudioEffect(&crate::boost::Boost::new(boost.clone(), delay.clone()), true);
-            let m = Mf { e, boost, delay, id, size: (0, 0) };
+            let m = Win { e, boost, delay, size: (0, 0) };
             if !audio_only {
                 m.e.EnableWindowlessSwapchainMode(true)?;
             }
             if let Some(d) = device {
                 m.set_device(d);
+            }
+            if eco {
+                m.set_eco(true);
             }
             // Поток байтов, а не URL: так работают пути с '#', '%' и кириллицей.
             let bs = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, &HSTRING::from(path))?;
@@ -106,7 +275,7 @@ impl Mf {
         }
     }
 
-    pub fn on_metadata(&mut self) {
+    fn on_metadata(&mut self) {
         let (mut w, mut h) = (0, 0);
         unsafe {
             // Размер с учётом пропорций пикселя.
@@ -120,10 +289,10 @@ impl Mf {
         }
     }
 
-    pub fn has_video(&self) -> bool {
+    fn has_video(&self) -> bool {
         unsafe { self.e.HasVideo().as_bool() }
     }
-    pub fn has_audio(&self) -> bool {
+    fn has_audio(&self) -> bool {
         unsafe { self.e.HasAudio().as_bool() }
     }
     /// Звуковые дорожки: номер потока и включён ли он.
@@ -138,11 +307,11 @@ impl Mf {
                 .collect()
         }
     }
-    pub fn audio_now(&self) -> Option<usize> {
+    fn audio_now(&self) -> Option<usize> {
         self.audio_streams().iter().position(|s| s.1)
     }
     /// Включает дорожку n из total; false: Windows видит файл иначе, нужен ffmpeg.
-    pub fn select_audio(&self, n: usize, total: usize) -> bool {
+    fn select_audio(&self, n: usize, total: usize) -> bool {
         let v = self.audio_streams();
         if v.len() != total {
             return false;
@@ -153,69 +322,75 @@ impl Mf {
         }
     }
     /// Играть через это устройство. Без вызова играет через системное, но вернуться к нему нельзя.
-    pub fn set_device(&self, id: &str) {
+    fn set_device(&self, id: &str) {
         unsafe {
             let _ = self.e.cast::<IMFMediaEngineAudioEndpointId>().and_then(|e| e.SetAudioEndpointId(&HSTRING::from(id)));
         }
     }
-    pub fn swapchain(&self) -> Option<HANDLE> {
+    /// Короткая очередь кадров: Full HD занимает на 20 МБ меньше.
+    fn set_eco(&self, on: bool) {
+        unsafe {
+            let _ = self.e.SetRealTimeMode(on);
+        }
+    }
+    fn swapchain(&self) -> Option<HANDLE> {
         unsafe { self.e.GetVideoSwapchainHandle().ok().filter(|h| !h.is_invalid()) }
     }
-    pub fn set_size(&self, w: i32, h: i32) {
+    fn set_size(&self, w: i32, h: i32) {
         let r = RECT { left: 0, top: 0, right: w, bottom: h };
         unsafe {
             let _ = self.e.UpdateVideoStream(None, Some(&r), None);
         }
     }
-    pub fn play(&self) {
+    fn play(&self) {
         unsafe {
             let _ = self.e.Play();
         }
     }
-    pub fn pause(&self) {
+    fn pause(&self) {
         unsafe {
             let _ = self.e.Pause();
         }
     }
     /// Следующий кадр на паузе.
-    pub fn step(&self) -> bool {
+    fn step(&self) -> bool {
         unsafe { self.e.FrameStep(true).is_ok() }
     }
-    pub fn pos(&self) -> f64 {
+    fn pos(&self) -> f64 {
         unsafe { self.e.GetCurrentTime() }
     }
-    pub fn duration(&self) -> f64 {
+    fn duration(&self) -> f64 {
         let d = unsafe { self.e.GetDuration() };
         if d.is_finite() { d } else { 0.0 }
     }
     /// Показано и пропущено кадров.
-    pub fn frames(&self) -> Option<(u32, u32)> {
+    fn frames(&self) -> Option<(u32, u32)> {
         let get = |id| unsafe {
             let v = self.e.GetStatistics(id).ok()?;
             Some(PropVariantToUInt32WithDefault(&v, 0))
         };
         Some((get(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED)?, get(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED)?))
     }
-    pub fn seeking(&self) -> bool {
+    fn seeking(&self) -> bool {
         unsafe { self.e.IsSeeking().as_bool() }
     }
-    pub fn seek(&self, t: f64, fast: bool) {
+    fn seek(&self, t: f64, fast: bool) {
         let mode = if fast { MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE } else { MF_MEDIA_ENGINE_SEEK_MODE_NORMAL };
         unsafe {
             let _ = self.e.SetCurrentTimeEx(t, mode);
         }
     }
     /// Сдвиг звука в секундах; слышен, когда доиграет уже готовый звук (меньше секунды).
-    pub fn set_delay(&self, d: f64) {
+    fn set_delay(&self, d: f64) {
         self.delay.store((d * 1000.0).round() as i32, Relaxed);
     }
-    pub fn set_volume(&self, v: f32) {
+    fn set_volume(&self, v: f32) {
         self.boost.store(v.max(1.0).to_bits(), Relaxed);
         unsafe {
             let _ = self.e.SetVolume(v.min(1.0) as f64);
         }
     }
-    pub fn set_rate(&self, r: f64) {
+    fn set_rate(&self, r: f64) {
         unsafe {
             let _ = self.e.SetDefaultPlaybackRate(r);
             let _ = self.e.SetPlaybackRate(r);
@@ -223,7 +398,7 @@ impl Mf {
     }
 }
 
-impl Drop for Mf {
+impl Drop for Win {
     fn drop(&mut self) {
         unsafe {
             let _ = self.e.Shutdown();

@@ -84,6 +84,19 @@ pub const QUEUE: usize = 5000;
 /// true: всё не поместилось, дальше предела не читаем.
 pub fn gather(mut from: Vec<PathBuf>, have: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     sort(&mut from);
+    // Диски, которые молчат, пропускаем сразу: иначе окно ждало бы каждый файл с них.
+    let root = |p: &Path| p.ancestors().last().unwrap_or(p).to_path_buf();
+    let mut dead: Vec<(PathBuf, bool)> = vec![];
+    from.retain(|p| {
+        let r = root(p);
+        let known = dead.iter().find(|d| d.0 == r).map(|d| d.1);
+        !known.unwrap_or_else(|| {
+            let q = r.clone();
+            let off = !r.as_os_str().is_empty() && quick(WAIT * 2, move || q.exists()).is_none();
+            dead.push((r, off));
+            off
+        })
+    });
     let room = QUEUE.saturating_sub(have.len());
     let mut seen: std::collections::HashSet<PathBuf> = have.iter().cloned().collect();
     let mut v = vec![];
@@ -134,6 +147,126 @@ pub fn save_playlist(to: &Path, list: &[PathBuf]) -> bool {
     std::fs::write(to, playlist_text(list, to.parent().unwrap_or(Path::new("")))).is_ok()
 }
 
+/// Сколько вопросов к дискам ещё ждут ответа.
+static ASKING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Спрашивает о файлах, но ждёт не дольше ms миллисекунд: пропавшая сеть молчит до минуты,
+/// а окно должно жить. None: ответа нет.
+pub fn quick<T: Send + 'static>(ms: u64, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ASKING.load(Relaxed) >= 8 {
+        return None;
+    }
+    let (to, from) = std::sync::mpsc::channel();
+    ASKING.fetch_add(1, Relaxed);
+    std::thread::spawn(move || {
+        let v = f();
+        ASKING.fetch_sub(1, Relaxed);
+        let _ = to.send(v);
+    });
+    from.recv_timeout(std::time::Duration::from_millis(ms)).ok()
+}
+
+/// Столько окно готово ждать ответа диска.
+pub const WAIT: u64 = 700;
+
+/// Есть ли такой файл; молчащий диск значит «нет».
+pub fn there(p: &Path) -> bool {
+    let p = p.to_path_buf();
+    quick(WAIT, move || p.is_file()).unwrap_or(false)
+}
+
+pub fn is_folder(p: &Path) -> bool {
+    let p = p.to_path_buf();
+    quick(WAIT, move || p.is_dir()).unwrap_or(false)
+}
+
+/// По чему узнаём тот же самый файл: размер и время изменения.
+pub type Stamp = (u64, std::time::SystemTime);
+
+pub fn stamp(p: &Path) -> Option<Stamp> {
+    let m = std::fs::File::open(p).and_then(|f| f.metadata()).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Почему файл не читается, если дело не в формате.
+pub struct Trouble {
+    pub why: String,
+    /// Пропал весь диск или сеть: файл может вернуться.
+    pub away: bool,
+}
+
+pub fn trouble(p: &Path) -> Option<Trouble> {
+    use crate::lang::{tr, trf};
+    let root = p.ancestors().last().filter(|r| !r.as_os_str().is_empty());
+    let away = |r: &Path| Trouble { why: trf("e_disk", &[&r.display().to_string().trim_end_matches('\\')]), away: true };
+    let file = p.to_path_buf();
+    let base = root.map(Path::to_path_buf);
+    let asked = quick(WAIT, move || match std::fs::File::open(&file) {
+        Ok(f) => Ok(f.metadata().is_ok_and(|m| m.len() == 0)),
+        Err(e) => Err((e.raw_os_error().unwrap_or(0), base.is_some_and(|r| !r.exists()))),
+    });
+    let say = |s: &'static str| Some(Trouble { why: tr(s).into(), away: false });
+    match (asked, root) {
+        (Some(Ok(empty)), _) => if empty { say("e_empty") } else { None },
+        (Some(Err((32 | 33, _))), _) => say("e_busy"),
+        (Some(Err((5, false))), _) => say("e_denied"),
+        // Устройство не готово или не подключено, сеть пропала.
+        (Some(Err((21 | 53 | 55 | 59 | 64 | 67 | 121 | 1006 | 1110 | 1167 | 1231 | 1232, _) | (_, true))) | None, Some(r)) => Some(away(r)),
+        _ => say("e_missing"),
+    }
+}
+
+/// Фото, которое Windows обычно открывает сама.
+pub fn plain_photo(p: &Path) -> bool {
+    let e = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "dib", "ico", "cur", "svg", "jxr", "wdp", "hdp"].contains(&e.as_str())
+}
+
+/// Пишет файл целиком или никак: сбой посреди записи не должен стереть прежний.
+pub fn put(p: &Path, s: &str) -> bool {
+    let mut new = p.as_os_str().to_owned();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    std::fs::write(&new, s).is_ok() && std::fs::rename(&new, p).is_ok() || std::fs::write(p, s).is_ok()
+}
+
+fn queue_file() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name("blik-queue.m3u8"))
+}
+
+/// Запоминает очередь и место в ней.
+pub fn keep_queue(list: &[PathBuf], now: Option<&Path>) {
+    let Some(f) = queue_file() else { return };
+    let at = list.iter().position(|p| Some(p.as_path()) == now).unwrap_or(0);
+    let s = format!("#EXTM3U\n#BLIK-NOW:{at}\n{}", playlist_text(list, f.parent().unwrap_or(Path::new(""))).trim_start_matches("#EXTM3U").trim_start());
+    if std::fs::read_to_string(&f).ok().as_ref() != Some(&s) {
+        put(&f, &s);
+    }
+}
+
+pub fn has_queue() -> bool {
+    queue_file().and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() > 0)
+}
+
+/// Прежняя очередь и номер файла, на котором её оставили. Пропавшие файлы не берём.
+pub fn kept_queue() -> Option<(Vec<PathBuf>, usize)> {
+    let f = queue_file()?;
+    let s = std::fs::read_to_string(&f).ok()?;
+    let at = s.lines().find_map(|l| l.strip_prefix("#BLIK-NOW:")?.parse::<usize>().ok()).unwrap_or(0);
+    let all = parse_playlist(&s, f.parent()?);
+    let now = all.get(at).cloned();
+    let v: Vec<PathBuf> = all.into_iter().filter(|p| p.is_file()).collect();
+    let at = v.iter().position(|p| Some(p) == now.as_ref()).unwrap_or(0);
+    (!v.is_empty()).then_some((v, at))
+}
+
+fn forget_queue() {
+    if let Some(f) = queue_file().filter(|f| f.exists()) {
+        let _ = std::fs::write(f, "");
+    }
+}
+
 /// Анимированные WebP и APNG показывает видеодвижок: WIC даёт только первый кадр.
 pub fn animated_still(p: &Path) -> bool {
     use std::io::Read;
@@ -156,10 +289,12 @@ pub struct Tags {
     pub artist: String,
     /// Обложка BGRA.
     pub art: Option<(u32, u32, Vec<u8>)>,
+    /// Поправка громкости, дБ.
+    pub gain: Option<f32>,
 }
 
 pub fn tags(p: &Path) -> Tags {
-    let mut t = Tags::default();
+    let mut t = Tags { gain: crate::fx::replay_gain(p), ..Tags::default() };
     unsafe {
         let hp = HSTRING::from(p);
         if let Ok(s) = SHGetPropertyStoreFromParsingName::<_, _, IPropertyStore>(&hp, None, GPS_DEFAULT) {
@@ -259,7 +394,12 @@ pub struct Config {
     pub opened: (u32, u32),
     /// Звуковое устройство, выбранное вместо системного.
     pub device: Option<crate::sound::Device>,
+    /// Нынешний профиль и настройки остальных.
+    pub profile: u8,
+    pub others: [Option<Opts>; PROFILES],
 }
+
+pub const PROFILES: usize = 3;
 
 impl Config {
     fn path() -> Option<PathBuf> {
@@ -272,7 +412,7 @@ impl Config {
         c
     }
     fn parse(s: &str) -> Config {
-        let mut c = Config { volume: 0.8, w: 1100, h: 680, max: false, lang: String::new(), fresh: false, opts: settings::defaults(), keys: keys::defaults(), opened: (0, 0), device: None };
+        let mut c = Config { volume: 0.8, w: 1100, h: 680, max: false, lang: String::new(), fresh: false, opts: settings::defaults(), keys: keys::defaults(), opened: (0, 0), device: None, profile: 0, others: [None; PROFILES] };
         // До появления переводов плеер был только русским: у прежних хозяев ничего не меняем.
         if !s.is_empty() && !s.lines().any(|l| l.starts_with("language=")) {
             c.lang = "ru".into();
@@ -292,6 +432,12 @@ impl Config {
                 }
                 continue;
             }
+            if let Some(i) = k.trim().strip_prefix("profile").and_then(|k| k.parse::<usize>().ok()).filter(|i| (1..=PROFILES).contains(i)) {
+                let mut o = settings::defaults();
+                v.split(',').filter_map(|p| p.split_once(':')).for_each(|(k, v)| put_opt(&mut o, k.trim(), v.trim()));
+                c.others[i - 1] = Some(o);
+                continue;
+            }
             let Ok(n) = v.trim().parse::<f32>() else { continue };
             match k.trim() {
                 "volume" => c.volume = n.clamp(0.0, 1.0),
@@ -300,37 +446,99 @@ impl Config {
                 "max" => c.max = n != 0.0,
                 "opened" => c.opened.0 = n as u32,
                 "opened_ffmpeg" => c.opened.1 = n as u32,
-                k => {
-                    if let Some(i) = settings::OPTS.iter().position(|o| o.key == k)
-                        && n >= 0.0
-                        && n < settings::OPTS[i].count() as f32
-                    {
-                        c.opts[i] = n as u8;
-                    }
-                }
+                "profile" => c.profile = n.clamp(1.0, PROFILES as f32) as u8 - 1,
+                k => put_opt(&mut c.opts, k, v.trim()),
             }
         }
         c
     }
     pub fn save(&self) {
-        if let Some(p) = Self::path() {
+        let Some(p) = Self::path() else { return };
+        // Первая запись новой версией: прежние настройки оставляем рядом на случай возврата.
+        if let Ok(old) = std::fs::read_to_string(&p)
+            && made_by(&old) != Some(env!("CARGO_PKG_VERSION"))
+        {
+            let _ = std::fs::write(p.with_file_name("blik-old.ini"), old);
+        }
+        // Через соседний файл: сбой посреди записи не должен стереть настройки.
+        let new = p.with_file_name("blik.ini.new");
+        if std::fs::write(&new, self.text()).is_err() || std::fs::rename(&new, &p).is_err() {
+            let _ = std::fs::remove_file(&new);
             let _ = std::fs::write(p, self.text());
         }
     }
     fn text(&self) -> String {
-        let mut s = format!("volume={}\nw={}\nh={}\nmax={}\n", self.volume, self.w, self.h, self.max as u8);
+        let mut s = format!("version={}\n", env!("CARGO_PKG_VERSION"));
+        s += &format!("volume={}\nw={}\nh={}\nmax={}\n", self.volume, self.w, self.h, self.max as u8);
         s += &format!("language={}\n", self.lang);
         s += &format!("opened={}\nopened_ffmpeg={}\n", self.opened.0, self.opened.1);
         if let Some((id, name)) = &self.device {
             s += &format!("device={id}\t{name}\n");
         }
-        for (o, v) in settings::OPTS.iter().zip(self.opts) {
+        s + &self.portable()
+    }
+
+    /// Только то, что есть смысл переносить на другой компьютер.
+    pub fn portable(&self) -> String {
+        let mut s = String::new();
+        for (i, (o, v)) in settings::OPTS.iter().zip(self.opts).enumerate() {
+            // Своих наборов эквалайзера обычно нет.
+            if i >= settings::MY && o.def == v {
+                continue;
+            }
             s += &format!("{}={v}\n", o.key);
         }
         for (b, k) in keys::BINDS.iter().zip(self.keys).filter(|(b, k)| b.def != *k) {
             s += &format!("key_{}={k}\n", b.id);
         }
+        if self.profile > 0 || self.others.iter().any(Option::is_some) {
+            s += &format!("profile={}\n", self.profile + 1);
+        }
+        for (i, o) in self.others.iter().enumerate().filter(|(i, _)| *i != self.profile as usize) {
+            let Some(o) = o else { continue };
+            // Пишем только отличия от обычного.
+            let v: Vec<String> = settings::OPTS.iter().zip(o).filter(|(d, v)| d.def != **v).map(|(d, v)| format!("{}:{v}", d.key)).collect();
+            s += &format!("profile{}={}\n", i + 1, v.join(","));
+        }
         s
+    }
+
+    /// Берёт настройки из файла, сделанного portable; false: это не он.
+    pub fn take(&mut self, s: &str) -> bool {
+        let known = |l: &str| l.split_once('=').is_some_and(|(k, _)| settings::OPTS.iter().any(|o| o.key == k.trim()));
+        if s.lines().filter(|l| known(l)).count() < 5 {
+            return false;
+        }
+        let c = Self::parse(s);
+        (self.opts, self.keys, self.profile, self.others) = (c.opts, c.keys, c.profile, c.others);
+        true
+    }
+
+    /// Переходит к соседнему профилю; новый начинается с копии нынешнего.
+    pub fn turn_profile(&mut self, d: i32) {
+        self.others[self.profile as usize] = Some(self.opts);
+        self.profile = (self.profile as i32 + d).rem_euclid(PROFILES as i32) as u8;
+        if let Some(o) = self.others[self.profile as usize] {
+            self.opts = o;
+        }
+    }
+}
+
+/// Какая версия записала настройки; у 0.1.0 пометки ещё не было.
+fn made_by(s: &str) -> Option<&str> {
+    s.lines().find_map(|l| l.strip_prefix("version=")).map(str::trim)
+}
+
+/// Непонятное и лишнее пропускаем: настройка останется обычной.
+fn put_opt(opts: &mut Opts, k: &str, v: &str) {
+    // Эквалайзер прежних версий: пять полос с шагом 3 дБ.
+    if let Some(n) = k.strip_prefix("eq").and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=5).contains(n)) {
+        return settings::old_band(opts, n - 1, v.parse().unwrap_or(4));
+    }
+    if let Some(i) = settings::OPTS.iter().position(|o| o.key == k)
+        && let Some(n) = v.parse::<f32>().ok().filter(|n| *n >= 0.0 && *n < settings::OPTS[i].count() as f32)
+    {
+        opts[i] = n as u8;
     }
 }
 
@@ -355,6 +563,41 @@ pub fn memory(h: windows::Win32::Foundation::HANDLE) -> usize {
 /// Где остановились в фильмах: строки «секунды<Tab>путь», новые сверху.
 fn history() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name("blik-history.txt"))
+}
+
+/// Закладки: строки «секунды<Tab>имя<Tab>путь», файл с последними правками сверху.
+fn marks_file() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.with_file_name("blik-marks.txt"))
+}
+
+pub fn marks(p: &Path) -> Vec<(f64, String)> {
+    let s = marks_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    read_marks(&s, &p.to_string_lossy())
+}
+
+pub fn set_marks(p: &Path, v: &[(f64, String)]) -> bool {
+    let Some(file) = marks_file() else { return false };
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    // Через соседний файл: сбой посреди записи не должен стереть остальные закладки.
+    let new = file.with_file_name("blik-marks.txt.new");
+    std::fs::write(&new, with_marks(&old, &p.to_string_lossy(), v)).is_ok() && std::fs::rename(&new, &file).is_ok()
+}
+
+fn read_marks(s: &str, key: &str) -> Vec<(f64, String)> {
+    let one = |l: &str| {
+        let mut x = l.splitn(3, '\t');
+        let (t, name, path) = (x.next()?.parse::<f64>().ok()?, x.next()?, x.next()?);
+        (path == key && t.is_finite() && t >= 0.0).then(|| (t, name.to_string()))
+    };
+    let mut v: Vec<_> = s.lines().filter_map(one).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    v
+}
+
+fn with_marks(old: &str, key: &str, v: &[(f64, String)]) -> String {
+    let own = v.iter().map(|(t, n)| format!("{t:.2}\t{}\t{key}", n.replace(['\t', '\r', '\n'], " ")));
+    let rest = old.lines().filter(|l| l.splitn(3, '\t').nth(2).is_some_and(|p| p != key)).map(str::to_string);
+    own.chain(rest).map(|l| l + "\n").collect()
 }
 
 /// Недавние файлы: путь в строке, новые сверху.
@@ -425,6 +668,7 @@ fn with_recent(old: &str, new: &[PathBuf]) -> String {
 
 pub fn forget_recent() {
     change_recent(|_| String::new());
+    forget_queue();
 }
 
 /// Забывает недавние файлы и все места остановки; false, если не вышло.
@@ -444,7 +688,7 @@ pub fn set_resume(p: &Path, t: Option<f64>) {
     let old = std::fs::read_to_string(&file).unwrap_or_default();
     let new = with_resume(&old, &p.to_string_lossy(), t);
     if new != old {
-        let _ = std::fs::write(file, new);
+        put(&file, &new);
     }
 }
 
@@ -468,6 +712,15 @@ pub fn is_next_episode(a: &Path, b: &Path) -> bool {
 
 /// Свободное имя для кадра: Изображения\\Blik\\Фильм 1-02-03.png.
 pub fn shot_path(video: &Path, t: f64) -> Option<PathBuf> {
+    picture(video, &time(t).replace(':', "-"), "png")
+}
+
+/// Свободное имя для контактного листа: Изображения\\Blik\\Фильм 4x5.jpg.
+pub fn sheet_path(video: &Path) -> Option<PathBuf> {
+    picture(video, "4x5", "jpg")
+}
+
+fn picture(video: &Path, tail: &str, ext: &str) -> Option<PathBuf> {
     let dir = unsafe {
         let s = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok()?;
         let p = PathBuf::from(HSTRING::from_wide(s.as_wide()).to_os_string());
@@ -475,8 +728,12 @@ pub fn shot_path(video: &Path, t: f64) -> Option<PathBuf> {
         p.join("Blik")
     };
     std::fs::create_dir_all(&dir).ok()?;
-    let name = format!("{} {}", video.file_stem()?.to_string_lossy(), time(t).replace(':', "-"));
-    let file = |n: u32| dir.join(if n == 1 { format!("{name}.png") } else { format!("{name} ({n}).png") });
+    free(&dir, &format!("{} {tail}", video.file_stem()?.to_string_lossy()), ext)
+}
+
+/// Имя, которого в папке ещё нет.
+pub fn free(dir: &Path, name: &str, ext: &str) -> Option<PathBuf> {
+    let file = |n: u32| dir.join(if n == 1 { format!("{name}.{ext}") } else { format!("{name} ({n}).{ext}") });
     (1..1000).map(file).find(|p| !p.exists())
 }
 
@@ -522,8 +779,66 @@ pub fn time(t: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// Кладёт текст в буфер обмена.
+pub fn to_clipboard(hwnd: windows::Win32::Foundation::HWND, s: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    let u: Vec<u16> = s.replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let ok = EmptyClipboard().is_ok()
+            && GlobalAlloc(GMEM_MOVEABLE, u.len() * 2).is_ok_and(|m| {
+                let p = GlobalLock(m) as *mut u16;
+                if !p.is_null() {
+                    p.copy_from_nonoverlapping(u.as_ptr(), u.len());
+                    let _ = GlobalUnlock(m);
+                }
+                // 13: CF_UNICODETEXT. После удачи память принадлежит Windows.
+                let ok = !p.is_null() && SetClipboardData(13, Some(HANDLE(m.0))).is_ok();
+                if !ok {
+                    let _ = GlobalFree(Some(m));
+                }
+                ok
+            });
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn silent_disk_does_not_hold_us() {
+        let t = std::time::Instant::now();
+        assert_eq!(super::quick(50, || std::thread::sleep(std::time::Duration::from_millis(400))), None);
+        assert!(t.elapsed().as_millis() < 300);
+        assert_eq!(super::quick(1000, || 5), Some(5));
+    }
+
+    #[test]
+    fn tells_files_apart() {
+        let d = std::env::temp_dir().join(format!("blik-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.mp4");
+        assert!(super::stamp(&f).is_none());
+        assert!(super::trouble(&f).is_some_and(|t| !t.away));
+        std::fs::write(&f, "").unwrap();
+        assert!(super::trouble(&f).is_some());
+        std::fs::write(&f, "один").unwrap();
+        let one = super::stamp(&f);
+        assert!(one.is_some() && super::stamp(&f) == one && super::trouble(&f).is_none());
+        std::fs::write(&f, "другой").unwrap();
+        assert!(super::stamp(&f) != one);
+        std::fs::remove_dir_all(&d).unwrap();
+        // Буква, к которой ничего не подключено.
+        if let Some(c) = ('G'..='Z').rev().find(|c| !std::path::Path::new(&format!("{c}:\\")).exists()) {
+            assert!(super::trouble(std::path::Path::new(&format!("{c}:\\a.mp4"))).is_some_and(|t| t.away));
+        }
+    }
+
     use super::*;
     #[test]
     fn kinds_and_time() {
@@ -585,6 +900,16 @@ mod tests {
         assert_eq!(gather(files(0, 9), &files(0, QUEUE)), (vec![], false));
     }
     #[test]
+    fn keeps_marks() {
+        let v = |x: &[(f64, &str)]| x.iter().map(|m| (m.0, m.1.to_string())).collect::<Vec<_>>();
+        let s = with_marks("", "C:\\a.mkv", &v(&[(90.5, "Погоня\tтут"), (3.0, "")]));
+        let s = with_marks(&s, "C:\\b.mkv", &v(&[(1.0, "x")]));
+        assert_eq!(read_marks(&s, "C:\\a.mkv"), v(&[(3.0, ""), (90.5, "Погоня тут")]));
+        let s = with_marks(&s, "C:\\a.mkv", &[]);
+        assert_eq!((read_marks(&s, "C:\\a.mkv"), s.as_str()), (vec![], "1.00\tx\tC:\\b.mkv\n"));
+        assert_eq!(read_marks("\nx\ty\tz\n-1\ta\tz\n5\tz", "z"), vec![]);
+    }
+    #[test]
     fn keeps_recent() {
         let p = |s: &str| PathBuf::from(s);
         let s = with_recent("", &[p("C:\\a.mkv"), p("C:\\b.mp3")]);
@@ -607,5 +932,59 @@ mod tests {
     fn tiny_handles_small_art() {
         assert_eq!(tiny(1, 1, &[1, 2, 3, 255]).len(), 12 * 12 * 4);
         assert_eq!(&tiny(640, 480, &vec![9; 640 * 480 * 4])[..4], &[9, 9, 9, 255]);
+    }
+    #[test]
+    fn keeps_profiles() {
+        let mut c = Config::parse("language=en\nnight=1\nkey_mute=78\n");
+        c.turn_profile(1);
+        assert_eq!((c.profile, c.opts[settings::NIGHT]), (1, 1));
+        c.opts[settings::NIGHT] = 0;
+        c.opts[settings::EQ] = 7;
+        c.opts[settings::MY + 11] = 3;
+        let c2 = Config::parse(&c.text());
+        assert_eq!((c2.profile, c2.opts, c2.others[0]), (1, c.opts, c.others[0]));
+        let mut d = c2;
+        d.turn_profile(-1);
+        assert_eq!((d.profile, d.opts[settings::NIGHT], d.opts[settings::EQ]), (0, 1, 0));
+        d.turn_profile(1);
+        assert_eq!(d.opts, c.opts);
+        // Перенос: своё окно и громкость остаются.
+        let mut e = Config::parse("language=ja\nw=900\nvolume=0.3\n");
+        assert!(!e.take("[x]\nhello=1\n") && !e.take(""));
+        assert!(e.take(&c.portable()));
+        assert_eq!((e.w, e.volume, e.opts, e.keys, e.lang.as_str()), (900, 0.3, c.opts, c.keys, "ja"));
+        assert!(!c.portable().contains("volume=") && !c.portable().contains("device="));
+        let bad = Config::parse("language=en\nprofile=99\nprofile2=night:9,zz:1,:,eq1\neq1=6\neq5=4\nprofile9=night:1\n");
+        assert_eq!((bad.profile, bad.others[1]), (2, Some(settings::defaults())));
+        // Эквалайзер прежних версий стал своим набором.
+        assert_eq!(settings::curve(&bad.opts), [18, 18, 12, 12, 12, 12, 12, 12, 12, 12]);
+    }
+    #[test]
+    fn explains_trouble() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = std::env::temp_dir().join(format!("blik-trouble-{}.mp4", std::process::id()));
+        // Язык тестов не задан: сравниваем с самими строками.
+        let t = |id| Some(crate::lang::tr(id).to_string());
+        assert_eq!(trouble(&p).map(|t| t.why), t("e_missing"));
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(trouble(&p).map(|t| t.why), t("e_empty"));
+        std::fs::write(&p, "x").unwrap();
+        assert_eq!(trouble(&p).map(|t| t.why), None);
+        let busy = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert_eq!(trouble(&p).map(|t| t.why), t("e_busy"));
+        drop(busy);
+        std::fs::remove_file(&p).unwrap();
+        // Буква без диска.
+        if let Some(d) = ('G'..='Z').rev().map(|c| PathBuf::from(format!("{c}:\\"))).find(|d| !d.exists()) {
+            let s = trouble(&d.join("a.mp4")).unwrap().why;
+            assert!(s.contains(&d.display().to_string()[..2]) && !s.contains('\\'), "{s}");
+        }
+        assert!(plain_photo(Path::new("a.JPG")) && !plain_photo(Path::new("a.jxl")));
+    }
+    #[test]
+    fn knows_who_wrote_settings() {
+        assert_eq!(made_by("volume=1\nw=5\n"), None);
+        assert_eq!(made_by("version=0.9.1\r\nw=5\n"), Some("0.9.1"));
+        assert_eq!(made_by(&Config::parse("").text()), Some(env!("CARGO_PKG_VERSION")));
     }
 }

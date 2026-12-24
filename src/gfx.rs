@@ -274,9 +274,14 @@ impl Gfx {
             if let Ok(d) = self.dc.GetDevice() {
                 d.ClearResources(0);
             }
-            if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
-                d.Trim();
-            }
+        }
+        self.cool();
+    }
+
+    /// Отдаёт рабочие буферы драйвера, они живут только от рисования до рисования.
+    pub fn cool(&self) {
+        if let Ok(d) = self.d3d.cast::<IDXGIDevice3>() {
+            unsafe { d.Trim() };
         }
     }
 
@@ -304,10 +309,10 @@ impl Gfx {
         }
     }
 
-    pub fn place_video(&self, x: f32, y: f32) {
+    /// m: куда попадают точки кадра, с поворотом и отражением.
+    pub fn place_video(&self, m: &Matrix3x2) {
         unsafe {
-            let _ = self.video.SetOffsetX2(x);
-            let _ = self.video.SetOffsetY2(y);
+            let _ = self.video.SetTransform2(m);
             let _ = self.dcomp.Commit();
         }
     }
@@ -417,31 +422,43 @@ impl Gfx {
         Painter::new(&self.dw, &self.dc)
     }
 
+    /// Рисует всё внутри `f` полупрозрачным как одно целое.
+    pub fn faded(&self, alpha: f32, f: impl FnOnce()) {
+        if alpha >= 1.0 {
+            return f();
+        }
+        let all = D2D_RECT_F { left: -1e6, top: -1e6, right: 1e6, bottom: 1e6 };
+        let p = D2D1_LAYER_PARAMETERS1 { contentBounds: all, maskTransform: Matrix3x2::identity(), opacity: alpha, ..Default::default() };
+        unsafe { self.dc.PushLayer(&p, None) };
+        f();
+        unsafe { self.dc.PopLayer() };
+    }
+
     pub fn styled(&self, p: &Painter, doc: &Doc, lift: f32) {
         p.draw(doc, &self.dc, &self.brush, lift);
     }
 
     /// Субтитры: белый текст с чёрной обводкой, прижат к низу области.
-    /// back: с тёмной подложкой.
-    pub fn subtitle(&self, s: &str, r: R, size: f32, back: bool) {
+    /// back: с тёмной подложкой; edge: толщина обводки, 1 обычная; top: сверху, а не снизу.
+    pub fn subtitle(&self, s: &str, r: R, size: f32, back: bool, edge: f32, top: bool) {
         let u: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let Ok(f) = self.dw.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &crate::lang::locale()) else {
                 return;
             };
             let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR);
+            let _ = f.SetParagraphAlignment(if top { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_FAR });
             let Ok(l) = self.dw.CreateTextLayout(&u, &f, r.w, r.h) else { return };
             let mut m = DWRITE_TEXT_METRICS::default();
             if back && l.GetMetrics(&mut m).is_ok() {
                 let p = size * 0.3;
                 self.fill(R::new(r.x + m.left - p, r.y + m.top - p * 0.3, m.width + p * 2.0, m.height + p * 0.6), p * 0.6, rgba(0, 0.65));
             }
-            let d = (size / 14.0).max(1.5);
+            let d = (size / 14.0).max(1.5) * edge;
             let rt: &ID2D1RenderTarget = &self.dc;
             let draw = |x: f32, y: f32| rt.DrawTextLayout(Vector2 { x: r.x + x, y: r.y + y }, &l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             self.brush.SetColor(&rgba(0, 0.9));
-            for i in 0..12 {
+            for i in 0..if edge > 0.0 { 12 } else { 0 } {
                 let (y, x) = (i as f32 * std::f32::consts::TAU / 12.0).sin_cos();
                 draw(x * d, y * d);
             }
@@ -470,6 +487,15 @@ impl Gfx {
 
     pub fn image(&self, b: &ID2D1Bitmap1, r: R, opacity: f32, mode: D2D1_INTERPOLATION_MODE) {
         unsafe { self.dc.DrawBitmap(b, Some(&r.d2d()), opacity, mode, None, None) }
+    }
+
+    /// Картинка с поворотом и отражением.
+    pub fn turned(&self, b: &ID2D1Bitmap1, r: R, m: &Matrix3x2, mode: D2D1_INTERPOLATION_MODE) {
+        unsafe {
+            self.dc.SetTransform(m);
+            self.dc.DrawBitmap(b, Some(&r.d2d()), 1.0, mode, None, None);
+            self.dc.SetTransform(&Matrix3x2::identity());
+        }
     }
 
     pub fn rounded_image(&self, b: &ID2D1Bitmap1, r: R, radius: f32) {

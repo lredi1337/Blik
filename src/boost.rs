@@ -42,6 +42,7 @@ struct State {
     output: Option<IMFMediaType>,
     queue: VecDeque<IMFSample>,
     lim: Limiter,
+    fx: crate::fx::Fx,
     /// Поток начинается заново: сдвиг применяется с первого сэмпла.
     fresh: bool,
     /// Действующий сдвиг в единицах 100 нс.
@@ -54,7 +55,7 @@ struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { input: None, output: None, queue: VecDeque::new(), lim: Limiter::default(), fresh: true, shift: 0, skip: 0, next: 0 }
+        State { input: None, output: None, queue: VecDeque::new(), lim: Limiter::default(), fx: Default::default(), fresh: true, shift: 0, skip: 0, next: 0 }
     }
 }
 
@@ -180,6 +181,13 @@ impl State {
         Ok(())
     }
 
+    fn shape(&mut self, v: &mut [f32], boost: f32, f: Fmt) {
+        if self.fx.ready(f.ch, f.rate) {
+            self.fx.run(v);
+        }
+        v.chunks_exact_mut(f.ch).for_each(|c| self.lim.run(c, boost, f.rate));
+    }
+
     fn process(&mut self, s: &IMFSample, boost: f32) -> Result<()> {
         let Some((_, f)) = self.input else { return err(MF_E_TRANSFORM_TYPE_NOT_SET) };
         unsafe {
@@ -188,15 +196,12 @@ impl State {
             b.Lock(&mut p, None, Some(&mut n))?;
             if f.float {
                 let v = std::slice::from_raw_parts_mut(p as *mut f32, n as usize / 4);
-                v.chunks_exact_mut(f.ch).for_each(|c| self.lim.run(c, boost, f.rate));
+                self.shape(v, boost, f);
             } else {
                 let v = std::slice::from_raw_parts_mut(p as *mut i16, n as usize / 2);
-                let mut t = vec![0f32; f.ch];
-                for c in v.chunks_exact_mut(f.ch) {
-                    t.iter_mut().zip(&*c).for_each(|(a, b)| *a = *b as f32 / 32768.0);
-                    self.lim.run(&mut t, boost, f.rate);
-                    c.iter_mut().zip(&t).for_each(|(a, b)| *a = (b * 32767.0) as i16);
-                }
+                let mut t: Vec<f32> = v.iter().map(|x| *x as f32 / 32768.0).collect();
+                self.shape(&mut t, boost, f);
+                v.iter_mut().zip(&t).for_each(|(a, b)| *a = (b * 32767.0) as i16);
             }
             b.Unlock()
         }
@@ -308,7 +313,8 @@ impl IMFTransform_Impl for Boost_Impl {
         let s = s.ok()?.clone();
         let boost = f32::from_bits(self.boost.load(Relaxed));
         // На обычной громкости звук проходит нетронутым.
-        if boost > 1.0 {
+        let f = st.input.as_ref().map(|i| i.1);
+        if boost > 1.0 || f.is_some_and(|f| st.fx.ready(f.ch, f.rate)) {
             st.process(&s, boost)?;
         }
         st.push(s, self.delay.load(Relaxed))

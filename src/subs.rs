@@ -4,6 +4,7 @@ use crate::lang::{self, Label};
 use std::path::{Path, PathBuf};
 
 use crate::ass;
+use crate::pics::Pics;
 
 #[derive(Debug, PartialEq)]
 pub struct Cue {
@@ -16,6 +17,8 @@ pub struct Cue {
 pub enum Lines {
     Plain(Vec<Cue>),
     Ass(Box<ass::Doc>),
+    /// Картинки с Blu-ray и DVD.
+    Pics(Pics),
 }
 
 impl Default for Lines {
@@ -32,6 +35,7 @@ impl Lines {
         match self {
             Lines::Plain(v) => v.is_empty(),
             Lines::Ass(d) => d.events.is_empty(),
+            Lines::Pics(_) => false,
         }
     }
     /// Текст на момент t без оформления.
@@ -39,11 +43,44 @@ impl Lines {
         match self {
             Lines::Plain(v) => at(v, t),
             Lines::Ass(d) => d.plain(t),
+            Lines::Pics(_) => String::new(),
         }
+    }
+    /// Начало соседней реплики: d 1 следующая, -1 прошлая.
+    pub fn near(&self, t: f64, d: i32) -> Option<f64> {
+        match self {
+            Lines::Plain(v) => beside_t(v.len(), t, d, |i| v[i].start, |_| true),
+            // Рисунки без слов репликами не считаем.
+            Lines::Ass(a) => beside_t(a.events.len(), t, d, |i| a.events[i].start, |i| !a.said(i).is_empty()),
+            Lines::Pics(p) => p.near(t, d),
+        }
+    }
+    /// Все реплики строками: для поиска.
+    pub fn all(&self) -> Vec<(f64, String)> {
+        let mut v: Vec<(f64, String)> = match self {
+            Lines::Plain(v) => v.iter().map(|c| (c.start, c.text.replace('\n', " "))).collect(),
+            Lines::Ass(d) => (0..d.events.len()).map(|i| (d.events[i].start, d.said(i))).collect(),
+            Lines::Pics(_) => vec![],
+        };
+        v.retain(|l| !l.1.is_empty());
+        // Сложные надписи: десятки слоёв и кадров с одним текстом.
+        v.dedup_by(|a, b| a.1 == b.1);
+        v
     }
 }
 
-const EXT: [&str; 4] = ["srt", "vtt", "ass", "ssa"];
+/// Ближайшее начало после t или перед ним среди n по порядку.
+fn beside_t(n: usize, t: f64, d: i32, start: impl Fn(usize) -> f64, fits: impl Fn(usize) -> bool) -> Option<f64> {
+    let i = if d > 0 { (0..n).find(|i| start(*i) > t && fits(*i)) } else { (0..n).rev().find(|i| start(*i) < t && fits(*i)) };
+    i.map(start)
+}
+
+const EXT: [&str; 6] = ["srt", "vtt", "ass", "ssa", "sup", "idx"];
+
+/// Файл с картинками вместо текста.
+pub fn is_pics(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sup") || e.eq_ignore_ascii_case("idx"))
+}
 
 pub fn is_subs(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -109,6 +146,86 @@ pub fn decode(b: &[u8]) -> String {
         Ok(s) => s.trim_start_matches('\u{feff}').into(),
         Err(_) => lang::old_text(b),
     }
+}
+
+/// Связь двух часов: время видео = время субтитров * k + сдвиг. Меряют её по двум местам (субтитры, видео).
+pub fn line_up(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let k = (b.1 - a.1) / (b.0 - a.0);
+    let shift = a.1 - a.0 * k;
+    ((0.8..1.25).contains(&k) && shift.abs() <= 60.0).then_some((k, shift))
+}
+
+/// Тот же файл субтитров с другими временами; всё остальное остаётся как было.
+pub fn retimed(s: &str, f: impl Fn(f64) -> f64) -> String {
+    let ass = ass::is_ass(s);
+    let f = |t: f64| f(t).max(0.0);
+    let (mut out, mut from, mut to) = (String::with_capacity(s.len() + 64), 1, 2);
+    for l in s.split_inclusive('\n') {
+        if ass {
+            let Some((k, v)) = l.split_once(':') else {
+                out.push_str(l);
+                continue;
+            };
+            if k.trim() == "Format" {
+                let at = |n: &str| v.split(',').position(|x| x.trim().eq_ignore_ascii_case(n));
+                if let (Some(a), Some(b)) = (at("start"), at("end")) {
+                    (from, to) = (a, b);
+                }
+            }
+            if !matches!(k.trim(), "Dialogue" | "Comment") {
+                out.push_str(l);
+                continue;
+            }
+            let new = v.splitn(from.max(to) + 2, ',').enumerate().map(|(i, x)| match ass::stamp(x) {
+                // В ASS сотые доли, и до десяти часов одна цифра.
+                Some(t) if i == from || i == to => {
+                    let c = (f(t) * 100.0).round() as u64;
+                    format!("{}:{:02}:{:02}.{:02}", c / 360_000, c / 6000 % 60, c / 100 % 60, c % 100)
+                }
+                _ => x.into(),
+            });
+            out += &format!("{k}:{}", new.collect::<Vec<_>>().join(","));
+        } else if let Some((a, b)) = l.split_once("-->")
+            && let (Some(x), Some(y)) = (stamp(a), stamp(b))
+        {
+            let dot = if a.contains(',') { ',' } else { '.' };
+            let put = |t: f64| {
+                let m = (f(t) * 1000.0).round() as u64;
+                format!("{:02}:{:02}:{:02}{dot}{:03}", m / 3_600_000, m / 60_000 % 60, m / 1000 % 60, m % 1000)
+            };
+            let b = b.trim_start();
+            // После времени бывают настройки места, за ними конец строки.
+            let tail = &b[b.find(char::is_whitespace).unwrap_or(b.len())..];
+            out += &format!("{} --> {}{tail}", put(x), put(y));
+        } else {
+            out.push_str(l);
+        }
+    }
+    out
+}
+
+/// Сохраняет исправленные субтитры рядом с видео под новым именем: «Фильм.ru.sync.srt».
+pub fn save_near(video: &Path, old: Option<&Path>, ext: &str, text: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    let stem = video.file_stem()?.to_string_lossy().into_owned();
+    let tail = old.and_then(|p| Some(p.file_stem()?.to_string_lossy().strip_prefix(&stem)?.to_string())).unwrap_or_default();
+    for n in 1..100 {
+        let p = video.with_file_name(format!("{stem}{tail}.sync{}.{ext}", if n == 1 { String::new() } else { n.to_string() }));
+        // Чужой файл не трогаем: создаём только новый.
+        match std::fs::File::create_new(&p) {
+            Ok(mut f) => {
+                if f.write_all(text.as_bytes()).is_ok() {
+                    return Some(p);
+                }
+                drop(f);
+                let _ = std::fs::remove_file(&p);
+                return None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 pub fn parse(s: &str) -> Vec<Cue> {
@@ -184,6 +301,24 @@ mod tests {
         assert_eq!(decode("\u{feff}Ёж".as_bytes()), "Ёж");
         assert_eq!(decode(&[0xcf, 0xf0, 0xe8, 0xb8]), "Приё");
         assert_eq!(decode(&[0xff, 0xfe, 0x16, 0x04]), "Ж");
+    }
+    #[test]
+    fn lines_up_by_two_places() {
+        // Субтитры от 25 кадров в секунду к фильму 23,976.
+        let (k, b) = line_up((60.0, 63.5625), (6000.0, 6256.25)).unwrap();
+        assert!((k - 25.0 / 24.0).abs() < 0.001 && (b - 1.0).abs() < 0.1, "{k} {b}");
+        assert_eq!((line_up((1.0, 1.0), (1.0, 5.0)), line_up((10.0, 10.0), (20.0, 90.0))), (None, None));
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,500 X1:10\r\n<i>Да</i>\r\n\r\n2\r\n01:00:00,000 --> 01:00:01,000\r\nНет";
+        assert_eq!(retimed(srt, |t| t * 2.0 - 3.0), "1\r\n00:00:00,000 --> 00:00:02,000 X1:10\r\n<i>Да</i>\r\n\r\n2\r\n01:59:57,000 --> 01:59:59,000\r\nНет");
+        let ass = "[Script Info]\nTitle: a\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,Да, 0:00:01.00\nComment: 0,x,0:00:02.00,D,\n";
+        assert_eq!(retimed(ass, |t| t + 0.5), ass.replace("0,0:00:01.00,0:00:02.00,Def", "0,0:00:01.50,0:00:02.50,Def").replace("x,0:00:02.00", "x,0:00:02.50"));
+        assert_eq!(retimed("WEBVTT\n\n00:01.000 --> 00:02.000\nA\n", |t| t + 1.0), "WEBVTT\n\n00:00:02.000 --> 00:00:03.000\nA\n");
+    }
+    #[test]
+    fn walks_lines() {
+        let l = Lines::parse("1\n00:00:01,000 --> 00:00:02,000\nа\nб\n\n2\n00:00:03,000 --> 00:00:04,000\nв\n".into());
+        assert_eq!((l.near(0.0, 1), l.near(1.0, 1), l.near(3.0, 1), l.near(3.5, -1), l.near(1.0, -1)), (Some(1.0), Some(3.0), None, Some(3.0), None));
+        assert_eq!(l.all(), [(1.0, "а б".to_string()), (3.0, "в".to_string())]);
     }
     #[test]
     fn matches_names() {

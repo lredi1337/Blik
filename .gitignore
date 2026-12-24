@@ -3,4 +3,7 @@ target/
 # Личные файлы установленного плеера
 blik.ini
 blik-*.txt
+blik-queue.m3u8
+blik-old.ini
+dist/
 defaults-backup.csv

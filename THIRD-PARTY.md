@@ -29,4 +29,6 @@ SOFTWARE
 
 `winresource` (MIT) is used only while building.
 
-FFmpeg is not included. If you install it, Blik starts it as a separate program.
+FFmpeg is not included in `blik.exe` and the Lite archive. If you install it, Blik starts it as a separate program.
+
+The Full archive has `ffmpeg.exe` and `ffprobe.exe` next to Blik. They are separate programs by the FFmpeg developers under their own license, usually GPL: the text is in `FFMPEG-LICENSE.txt`, the build and a link to its source code are in `FFMPEG.txt`.

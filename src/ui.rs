@@ -23,6 +23,9 @@ fn step(row: f32) -> f32 {
     if row < 440.0 { 164.0 } else { 200.0 }
 }
 
+/// Надписи полос эквалайзера.
+const BAND: [&str; 10] = ["eq1", "eq2", "eq3", "eq4", "eq5", "eq6", "eq7", "eq8", "eq9", "eq10"];
+
 impl App {
     /// Нижняя полоса управления: щелчок по ней не ставит на паузу.
     pub fn panel(&self) -> Option<R> {
@@ -41,10 +44,15 @@ impl App {
                 v.push((id, R::new(x, 0.0, 46.0, 32.0)));
             }
         }
-        if let Some(tab) = self.settings {
+        if self.settings.is_some() {
             // Окно настроек закрывает собой всё остальное.
-            self.settings_layout(tab, &mut v);
+            self.settings_layout(&mut v);
             return v;
+        }
+        if self.coming.is_some() {
+            v.extend([Id::NextNow, Id::NextNo, Id::Blank].into_iter().filter_map(|i| Some((i, self.series_rect(i)?))));
+        } else if self.skip_now.is_some() && !self.menu {
+            v.extend(self.series_rect(Id::Skip).map(|r| (Id::Skip, r)));
         }
         if self.menu {
             let m = self.menu_rect();
@@ -59,9 +67,18 @@ impl App {
                 if matches!(items.get(i), Some(Item::File(_))) && self.list.len() > 1 {
                     v.push((Id::Drop(i as u16), R::new(m.x + m.w - 38.0, y + 2.0, 28.0, 28.0)));
                 }
+                if matches!(items.get(i), Some(Item::Mark(_))) {
+                    v.push((Id::Drop(i as u16), R::new(m.x + m.w - 38.0, y + 2.0, 28.0, 28.0)));
+                    v.push((Id::Pen(i as u16), R::new(m.x + m.w - 70.0, y + 2.0, 28.0, 28.0)));
+                }
                 if items.get(i) == Some(&Item::ListHead) {
                     v.push((Id::ListAdd, R::new(m.x + m.w - 38.0, y + 2.0, 28.0, 28.0)));
                     v.push((Id::ListSave, R::new(m.x + m.w - 70.0, y + 2.0, 28.0, 28.0)));
+                    if self.list.len() > 2 {
+                        for (k, id) in [Id::ListMix, Id::ListSort, Id::ListFind].into_iter().enumerate() {
+                            v.push((id, R::new(m.x + m.w - 102.0 - 32.0 * k as f32, y + 2.0, 28.0, 28.0)));
+                        }
+                    }
                 }
                 v.push((Id::Row(i as u16), R::new(m.x + 6.0, m.y + 6.0 + k as f32 * ROW, m.w - 12.0, ROW)));
             }
@@ -77,7 +94,11 @@ impl App {
         if self.path.is_none() {
             v.push((Id::More, R::new(w - 50.0, h - 44.0, 36.0, 34.0)));
             let y = self.start_y();
-            v.push((Id::Open, R::new((w / 2.0 - 80.0).round(), y + 98.0, 160.0, 40.0)));
+            let side = if self.old_queue { 86.0 } else { 0.0 };
+            v.push((Id::Open, R::new((w / 2.0 - 80.0 - side).round(), y + 98.0, 160.0, 40.0)));
+            if self.old_queue {
+                v.push((Id::Queue, R::new((w / 2.0 + 6.0).round(), y + 98.0, 160.0, 40.0)));
+            }
             let rw = (w - 48.0).min(460.0).round();
             for i in 0..self.recent_fit() {
                 v.push((Id::Recent(i as u8), R::new(((w - rw) / 2.0).round(), y + 196.0 + i as f32 * RECENT_H, rw, RECENT_H - 4.0)));
@@ -199,6 +220,44 @@ impl App {
         ((self.size().1 - tall) / 2.0 + if n > 0 { 8.0 } else { 3.0 }).round()
     }
 
+    fn draw_subs(&self, w: f32, h: f32) {
+        let opt = |i: usize| self.opts[i] as usize;
+        if let (Some(p), Lines::Ass(d)) = (&self.painter, &self.cues) {
+            // Панель управления не должна закрывать нижние реплики.
+            let lift = (p.bottom() - (h - 84.0)).max(0.0) * self.alpha;
+            self.g.styled(p, d, lift);
+        }
+        let (size, scale) = ((h * 0.045).clamp(16.0, 60.0), set::SUB_SCALE[opt(set::SUB_SIZE)]);
+        let (back, edge) = (self.opts[set::SUB_BACK] == 1, opt(set::SUB_EDGE) as f32 / 2.0);
+        let up = set::SUB_LIFT[opt(set::SUB_POS)];
+        if !self.sub_text.is_empty() {
+            // Над полосой управления, если она видна.
+            let low = (h * 0.05).max(84.0 * self.alpha) + h * up;
+            self.g.subtitle(&self.sub_text, R::new(w * 0.08, 0.0, w * 0.84, h - low), size * scale, back, edge, false);
+        }
+        if !self.sub2_text.is_empty() {
+            let top = (h * 0.04).max(40.0 * self.alpha);
+            self.g.subtitle(&self.sub2_text, R::new(w * 0.08, top, w * 0.84, h - top), size * scale * 0.85, back, edge, true);
+        }
+        if let (Some((_, pics)), Lines::Pics(p), Some(v)) = (&self.pic, &self.cues, self.sub_view()) {
+            let (cw, ch) = p.canvas();
+            let v = v.video;
+            let kx = v.w / cw;
+            // В фильме без чёрных полос холст Blu-ray выше кадра: совмещаем середины.
+            let (ky, y0) = if p.stretched() { (v.h / ch, v.y) } else { (kx, v.y + (v.h - ch * kx) / 2.0) };
+            let end = pics.iter().map(|(r, _)| y0 + (r.y + r.h) * ky).fold(0.0, f32::max);
+            let mid = v.x + v.w / 2.0;
+            // Нижние картинки держим в окне и над панелью управления.
+            let low = end > h / 2.0;
+            let lift = if low { (end - (h - 12.0 - 72.0 * self.alpha)).max(0.0) + v.h * up } else { 0.0 };
+            for (r, b) in pics {
+                let (x, y) = (v.x + r.x * kx, y0 + r.y * ky);
+                let r = R::new(mid + (x - mid) * scale, end + (y - end) * if low { scale } else { 1.0 } - lift, r.w * kx * scale, r.h * ky * if low { scale } else { 1.0 });
+                self.g.image(b, r, 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+            }
+        }
+    }
+
     /// Сколько строк меню помещается над полосой управления.
     pub fn rows_fit(&self) -> usize {
         (((self.size().1 - 72.0 - 60.0) / ROW) as usize).max(3)
@@ -207,7 +266,7 @@ impl App {
     pub fn menu_rect(&self) -> R {
         let (w, h) = self.size();
         let n = self.items().len().min(self.rows_fit());
-        let wide = if matches!(self.page, Page::Recent | Page::List | Page::Sound) { 420.0f32 } else { 320.0 };
+        let wide = if matches!(self.page, Page::Recent | Page::List | Page::Sound | Page::Find | Page::Files | Page::Marks | Page::Tools) { 420.0f32 } else { 320.0 };
         let (mw, mh) = (wide.min(w - 28.0), n as f32 * ROW + 12.0);
         match self.menu_at {
             Some((x, y)) => R::new(x.min(w - mw - 8.0).max(8.0), y.min(h - mh - 8.0).max(8.0), mw, mh),
@@ -225,7 +284,7 @@ impl App {
     }
 
     fn line_h(&self) -> f32 {
-        if matches!(self.settings, Some(set::KEYS | set::LANGUAGE)) { 27.0 } else { 52.0 }
+        if matches!(self.settings, Some(set::KEYS | set::LANGUAGE)) && self.hunt.is_empty() { 27.0 } else { 52.0 }
     }
 
     /// Сколько строк настроек видно сразу.
@@ -233,7 +292,7 @@ impl App {
         (((self.settings_rect().0.h - 68.0) / self.line_h()) as usize).max(1)
     }
 
-    fn settings_layout(&self, tab: u8, v: &mut Vec<(Id, R)>) {
+    fn settings_layout(&self, v: &mut Vec<(Id, R)>) {
         let (p, side) = self.settings_rect();
         v.push((Id::Shut, R::new(p.x + p.w - 44.0, p.y + 12.0, 32.0, 32.0)));
         let th = ((p.h - 62.0) / TABS.len() as f32).min(40.0);
@@ -242,12 +301,14 @@ impl App {
         }
         let lh = self.line_h();
         let (x, w) = (p.x + side + 8.0, p.w - side - 20.0);
-        for (k, (i, l)) in TABS[tab as usize].lines.iter().enumerate().skip(self.scroll).take(self.lines_fit()).enumerate() {
+        for (k, (i, l)) in self.lines().iter().enumerate().skip(self.scroll).take(self.lines_fit()).enumerate() {
             let y = p.y + 56.0 + k as f32 * lh;
             let arrows = match l {
                 Line::Opt(o) => !OPTS[*o].vals.is_empty(),
                 Line::Now(a) => self.can_adjust(*a),
+                Line::Band(_) => true,
                 Line::Device => self.devices.len() > 1,
+                Line::Profile => true,
                 _ => false,
             };
             if arrows {
@@ -270,9 +331,9 @@ impl App {
             self.draw_control(id, r);
             if id == Id::Blank {
                 g.fill(R::new(p.x + side, p.y + 12.0, 1.0, p.h - 24.0), 0.0, white(0.08));
-                let title = tr(TABS[tab as usize].name);
+                let title = if self.hunt.is_empty() { tr(TABS[tab as usize].name) } else { &self.hunt };
                 g.text(title, Font::Head, R::new(p.x + side + 20.0, p.y + 10.0, p.w - side - 70.0, 36.0), white(0.96));
-                if tab == set::KEYS {
+                if tab == set::KEYS && self.hunt.is_empty() || self.grab.is_some() {
                     let tw = g.width(title, Font::Head);
                     let hint = match self.grab {
                         Some(_) => tr("grab"),
@@ -282,17 +343,94 @@ impl App {
                     g.text(hint, Font::Small, R::new(p.x + side + 36.0 + tw, p.y + 12.0, p.w - side - 86.0 - tw, 36.0), white(0.55));
                 }
                 if side > 60.0 {
-                    g.text(tr("settings"), Font::Text, R::new(p.x + 20.0, p.y + 10.0, side - 28.0, 36.0), white(0.55));
+                    // Поиск: печатать можно сразу.
+                    let b = R::new(p.x + 8.0, p.y + 12.0, side - 16.0, 32.0);
+                    g.fill(b, 8.0, white(0.06));
+                    g.text("\u{E721}", Font::SmallIcon, R::new(b.x + 2.0, b.y, 36.0, b.h), white(0.6));
+                    let q = if self.hunt.is_empty() { tr("hunt_tip").to_string() } else { format!("{}|", self.hunt) };
+                    g.text(&q, Font::Text, R::new(b.x + 42.0, b.y, b.w - 46.0, b.h), white(if self.hunt.is_empty() { 0.45 } else { 1.0 }));
                 }
             }
         }
         // Есть что прокрутить: тонкая полоска справа.
-        let (n, fit) = (TABS[tab as usize].lines.len(), self.lines_fit());
+        let (n, fit) = (self.lines().len(), self.lines_fit());
         if n > fit {
             let (y, len) = (p.y + 56.0, p.h - 68.0);
             let k = len / n as f32;
             g.fill(R::new(p.x + p.w - 7.0, y + k * self.scroll as f32, 3.0, k * fit as f32), 1.5, white(0.3));
         }
+    }
+
+    /// Действует ли строка сейчас.
+    fn live(&self, l: Line) -> bool {
+        match l {
+            Line::Now(k) => self.can_adjust(k),
+            Line::Loop => self.is_media(),
+            _ => true,
+        }
+    }
+
+    /// Название, пояснение, значение и положение выключателя.
+    pub fn line_text(&self, l: Line) -> (String, String, String, Option<bool>) {
+        let live = self.live(l);
+        let now = tr("h_until");
+        let version = format!("{}  ·  {}  ·  {}", trf("version", &[&env!("CARGO_PKG_VERSION")]), env!("CARGO_PKG_AUTHORS"), env!("CARGO_PKG_LICENSE"));
+        // Название, пояснение, значение, положение выключателя.
+        let (name, hint, val, on): (&str, &str, String, Option<bool>) = match l {
+            Line::Opt(i) => {
+                let (o, v) = (&OPTS[i], self.opts[i]);
+                let hint = if o.hint.is_empty() { "" } else { tr(o.hint) };
+                if o.vals.is_empty() { (tr(o.name), hint, String::new(), Some(v == 1)) } else { (tr(o.name), hint, set::value(o.vals[v as usize]), None) }
+            }
+            Line::Band(i) => (tr(BAND[i as usize]), tr("eq"), set::value(OPTS[set::MY].vals[set::curve(&self.opts)[i as usize] as usize]), None),
+            Line::Now(k) => {
+                let (name, off) = match k {
+                    set::SPEED => (tr("speed"), tr("h_media")),
+                    set::SLEEP => (tr("sleep"), tr("h_media")),
+                    set::SOUND_SHIFT => (tr("sh_sound"), tr("h_video")),
+                    _ => (tr("sh_subs"), tr("h_subs")),
+                };
+                let on = match k {
+                    set::SPEED => tr("h_speed"),
+                    set::SLEEP => tr("h_sleep"),
+                    _ => tr("h_file"),
+                };
+                (name, if live { on } else { off }, if live { self.adjust_text(k) } else { String::new() }, None)
+            }
+            Line::Device => {
+                // В узкую строку помещается только начало: «Наушники (…)».
+                let name = self.devices.get(self.device_at()).map_or("", |d| if self.device_at() == 0 { tr("dev_win") } else { d.1.split(" (").next().unwrap_or("") });
+                (tr("device"), tr("h_device"), name.into(), None)
+            }
+            Line::Loop => (tr("loop"), if live { now } else { tr("h_media") }, String::new(), Some(self.looped)),
+            Line::Top => (tr("top"), now, String::new(), Some(self.top)),
+            Line::Stats => (tr("stats"), tr("h_stats"), String::new(), Some(self.stats.is_some())),
+            Line::Do(j) => {
+                let sure = self.sure == Some(j);
+                match j {
+                    Job::Turn => (tr("k_rotate"), tr("h_turn"), "\u{E7AD}".into(), None),
+                    Job::Mirror => (tr("k_mirror"), tr("h_mirror"), "\u{E8AB}".into(), None),
+                    Job::Picture => (tr("pic_reset"), tr("h_pic_reset"), "\u{E72C}".into(), None),
+                    Job::Flat => (tr("eq_flat"), tr("h_eq_flat"), "\u{E72C}".into(), None),
+                    Job::Export => (tr("set_out"), tr("set_out_h"), "\u{E74E}".into(), None),
+                    Job::Import => (tr("set_in"), tr("set_in_h"), "\u{E8E5}".into(), None),
+                    Job::Update => (tr("update"), tr("update_h"), "\u{E774}".into(), None),
+                    Job::Report => (tr("report"), tr("report_h"), "\u{E8C8}".into(), None),
+                    Job::Assoc => (tr("assoc"), tr("h_assoc"), "\u{E8A7}".into(), None),
+                    Job::Forget if sure => (tr("forget_sure"), tr("h_forget_sure"), String::new(), None),
+                    Job::Forget => (tr("forget"), tr("h_forget"), String::new(), None),
+                    Job::Keys if sure => (tr("keys_sure"), tr("h_keys_sure"), String::new(), None),
+                    Job::Keys => (tr("keys_back"), tr("h_keys"), String::new(), None),
+                    Job::Reset if sure => (tr("reset_sure"), tr("h_reset_sure"), String::new(), None),
+                    Job::Reset => (tr("reset"), tr("h_reset"), String::new(), None),
+                }
+            }
+            Line::Version => ("Blik", &version, String::new(), None),
+            Line::Ffmpeg => ("FFmpeg", if crate::ff::available() { tr("ff_yes") } else { tr("ff_no") }, String::new(), None),
+            Line::Profile => (tr("prof"), tr("prof_h"), (self.profile + 1).to_string(), None),
+            Line::Key(..) | Line::Bind(_) | Line::Lang(_) => ("", "", String::new(), None),
+        };
+        (name.into(), hint.into(), val, on)
     }
 
     fn draw_line(&self, l: Line, r: R, glow: f32) {
@@ -326,58 +464,9 @@ impl App {
             g.text(&wheel, Font::Text, R::new(r.x + 12.0, r.y, kw - 12.0, r.h), white(0.6));
             return g.text(tr(what), Font::Text, R::new(r.x + 12.0 + kw, r.y, r.w - kw - 16.0, r.h), white(0.5));
         }
-        let live = match l {
-            Line::Now(k) => self.can_adjust(k),
-            Line::Loop => self.is_media(),
-            _ => true,
-        };
-        let now = tr("h_until");
-        let version = format!("{}  ·  {}  ·  {}", trf("version", &[&env!("CARGO_PKG_VERSION")]), env!("CARGO_PKG_AUTHORS"), env!("CARGO_PKG_LICENSE"));
-        // Название, пояснение, значение, положение выключателя.
-        let (name, hint, val, on): (&str, &str, String, Option<bool>) = match l {
-            Line::Opt(i) => {
-                let (o, v) = (&OPTS[i], self.opts[i]);
-                let hint = if o.hint.is_empty() { "" } else { tr(o.hint) };
-                if o.vals.is_empty() { (tr(o.name), hint, String::new(), Some(v == 1)) } else { (tr(o.name), hint, set::value(o.vals[v as usize]), None) }
-            }
-            Line::Now(k) => {
-                let (name, off) = match k {
-                    set::SPEED => (tr("speed"), tr("h_media")),
-                    set::SLEEP => (tr("sleep"), tr("h_media")),
-                    set::SOUND_SHIFT => (tr("sh_sound"), tr("h_video")),
-                    _ => (tr("sh_subs"), tr("h_subs")),
-                };
-                let on = match k {
-                    set::SPEED => tr("h_speed"),
-                    set::SLEEP => tr("h_sleep"),
-                    _ => tr("h_file"),
-                };
-                (name, if live { on } else { off }, if live { self.adjust_text(k) } else { String::new() }, None)
-            }
-            Line::Device => {
-                // В узкую строку помещается только начало: «Наушники (…)».
-                let name = self.devices.get(self.device_at()).map_or("", |d| if self.device_at() == 0 { tr("dev_win") } else { d.1.split(" (").next().unwrap_or("") });
-                (tr("device"), tr("h_device"), name.into(), None)
-            }
-            Line::Loop => (tr("loop"), if live { now } else { tr("h_media") }, String::new(), Some(self.looped)),
-            Line::Top => (tr("top"), now, String::new(), Some(self.top)),
-            Line::Stats => (tr("stats"), tr("h_stats"), String::new(), Some(self.stats.is_some())),
-            Line::Do(j) => {
-                let sure = self.sure == Some(j);
-                match j {
-                    Job::Assoc => (tr("assoc"), tr("h_assoc"), "\u{E8A7}".into(), None),
-                    Job::Forget if sure => (tr("forget_sure"), tr("h_forget_sure"), String::new(), None),
-                    Job::Forget => (tr("forget"), tr("h_forget"), String::new(), None),
-                    Job::Keys if sure => (tr("keys_sure"), tr("h_keys_sure"), String::new(), None),
-                    Job::Keys => (tr("keys_back"), tr("h_keys"), String::new(), None),
-                    Job::Reset if sure => (tr("reset_sure"), tr("h_reset_sure"), String::new(), None),
-                    Job::Reset => (tr("reset"), tr("h_reset"), String::new(), None),
-                }
-            }
-            Line::Version => ("Blik", &version, String::new(), None),
-            Line::Ffmpeg => ("FFmpeg", if crate::ff::available() { tr("ff_yes") } else { tr("ff_no") }, String::new(), None),
-            Line::Key(..) | Line::Bind(_) | Line::Lang(_) => return,
-        };
+        let live = self.live(l);
+        let (name, hint, val, on) = self.line_text(l);
+        let (name, hint) = (name.as_str(), hint.as_str());
         let k = if live { 1.0 } else { 0.4 };
         let idle = matches!(l, Line::Version | Line::Ffmpeg) || !live;
         if !idle {
@@ -407,7 +496,9 @@ impl App {
 
     fn draw_stats(&self, v: &[(&'static str, String)]) {
         let g = &self.g;
-        let w = (self.size().0 - 32.0).min(400.0);
+        let w = (self.size().0 - 32.0).min(440.0);
+        // В низком окне лишние строки не показываем.
+        let v = &v[..v.len().min(((self.size().1 - 80.0) / 21.0).max(1.0) as usize)];
         let r = R::new(16.0, 48.0, w, v.len() as f32 * 21.0 + 18.0);
         g.fill(r, 10.0, rgba(PANEL, 0.86));
         for (i, (k, s)) in v.iter().enumerate() {
@@ -467,9 +558,9 @@ impl App {
 
         // Чистое видео: наш слой не нужен вообще.
         let direct = matches!(self.engine, Engine::Mf(_)) && self.has_video;
-        if direct && self.alpha == 0.0 && ta == 0.0 && !self.subs_shown() && self.stats.is_none() {
+        if direct && self.alpha == 0.0 && ta == 0.0 && !self.subs_shown() && self.stats.is_none() && !self.skip_shown() && self.coming.is_none() {
             let hid = self.g.show_ui(false);
-            if self.cues.is_empty() {
+            if self.cues.is_empty() && self.cues2.is_empty() {
                 self.g.free_ui();
             } else if hid {
                 // Между репликами буферы держим: пересоздавать их сотни раз за серию дороже.
@@ -489,15 +580,8 @@ impl App {
         }
         self.draw_content(w, h);
         self.draw_shade(w, h);
-        if let (Some(p), Lines::Ass(d)) = (&self.painter, &self.cues) {
-            // Панель управления не должна закрывать нижние реплики.
-            let lift = (p.bottom() - (h - 84.0)).max(0.0) * self.alpha;
-            self.g.styled(p, d, lift);
-        }
-        if !self.sub_text.is_empty() {
-            // Над полосой управления, если она видна.
-            let low = (h * 0.05).max(84.0 * self.alpha);
-            self.g.subtitle(&self.sub_text, R::new(w * 0.08, 0.0, w * 0.84, h - low), (h * 0.045).clamp(16.0, 60.0) * set::SUB_SCALE[self.opts[set::SUB_SIZE] as usize], self.opts[set::SUB_BACK] == 1);
+        if self.subs_shown() {
+            self.g.faded(set::SUB_CLEAR[self.opts[set::SUB_ALPHA] as usize], || self.draw_subs(w, h));
         }
         if let Some(v) = self.stats.as_ref().filter(|_| self.settings.is_none()) {
             self.draw_stats(v);
@@ -505,6 +589,7 @@ impl App {
         if self.alpha > 0.0 {
             self.draw_ui(w);
         }
+        self.draw_series();
         if let Some((s, _)) = &self.toast {
             let tw = (40.0 + self.g.width(s, Font::Center)).min(w - 16.0);
             let r = R::new(((w - tw) / 2.0).round(), 52.0, tw, 34.0);
@@ -520,6 +605,10 @@ impl App {
             self.sub_rest = Instant::now() + took * 2;
         }
         self.g.show_ui(true);
+        if self.kind == Kind::Audio && !self.dirty && self.drag.is_none() {
+            // Музыка рисует раз в секунду: незачем между делом держать 1,5 МБ.
+            self.g.cool();
+        }
         self.tick();
     }
 
@@ -551,12 +640,22 @@ impl App {
         self.draw_photo(px);
         if let (Some(f), Engine::Ff(e)) = (&self.frame, &self.engine) {
             let (fw, fh) = (e.info.w as f32, e.info.h as f32);
-            let (mut x, mut y, mut vw, mut vh) = self.fitted(fw, fh);
+            let (sw, sh) = self.shown(fw, fh);
+            let (mut x, mut y, mut vw, mut vh) = self.fitted(sw, sh);
             if self.anim && vw > fw {
                 // Маленькие анимации не растягиваем.
                 (x, y, vw, vh) = (((g.w as f32 - fw) / 2.0).floor(), ((g.h as f32 - fh) / 2.0).floor(), fw, fh);
             }
-            g.image(f, R::new(x * px, y * px, vw * px, vh * px), 1.0, D2D1_INTERPOLATION_MODE_LINEAR);
+            // При сильном уменьшении обычный способ пропускает точки, и картинка рябит.
+            let mode = if fw > vw * 1.2 { D2D1_INTERPOLATION_MODE_MULTI_SAMPLE_LINEAR } else if self.opts[set::SCALE] > 0 && !self.anim { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR };
+            if self.turns == 0 && !self.mirrored {
+                g.image(f, R::new(x * px, y * px, vw * px, vh * px), 1.0, mode);
+            } else {
+                let (iw, ih) = if self.turns % 2 == 1 { (vh, vw) } else { (vw, vh) };
+                let mut m = self.turning((x, y, vw, vh), iw, ih);
+                (m.m11, m.m12, m.m21, m.m22, m.m31, m.m32) = (m.m11 * px, m.m12 * px, m.m21 * px, m.m22 * px, m.m31 * px, m.m32 * px);
+                g.turned(f, R::new(0.0, 0.0, iw, ih), &m, mode);
+            }
         }
         if self.kind == Kind::Audio && !self.has_video {
             self.draw_audio(w, h);
@@ -577,6 +676,9 @@ impl App {
             8 => [0.0, -1.0, 1.0, 0.0],
             _ => [1.0, 0.0, 0.0, 1.0],
         };
+        if self.mirrored {
+            (m[0], m[2]) = (-m[0], -m[2]);
+        }
         for _ in 0..self.turns {
             m = [-m[1], m[0], -m[3], m[2]];
         }
@@ -656,10 +758,10 @@ impl App {
         if let Some(tab) = self.settings {
             return self.draw_settings(tab, all);
         }
-        let (menu, mut rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|b| matches!(b.0, Id::Row(_) | Id::Adj(..) | Id::Blank | Id::Drop(_) | Id::ListAdd | Id::ListSave));
+        let (menu, mut rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|b| matches!(b.0, Id::Row(_) | Id::Adj(..) | Id::Blank | Id::Drop(_) | Id::Pen(_) | Id::ListAdd | Id::ListSave | Id::ListFind | Id::ListSort | Id::ListMix));
         // Полоса времени последняя: в маленьком окне её кадр ложится поверх кнопок.
         rest.sort_by_key(|b| b.0 == Id::Seek);
-        for (id, r) in rest {
+        for (id, r) in rest.into_iter().filter(|b| !matches!(b.0, Id::Skip | Id::NextNow | Id::NextNo)) {
             self.draw_control(id, r);
         }
         // Подложка меню в списке последняя, а рисуется первой.
@@ -668,6 +770,9 @@ impl App {
         }
         if let Some(s) = &self.ask {
             self.draw_ask(s);
+        }
+        if let Some(n) = &self.naming {
+            self.draw_naming(n);
         }
         if let Some(Drag::Row(_)) = self.drag {
             // Черта там, куда встанет строка.
@@ -684,7 +789,80 @@ impl App {
         format!("{minus}{}  /  {}", known(self.ready, t), known(d > 0.0, d))
     }
 
+    /// Кнопка пропуска и окошко следующей серии: их видно и без панели управления.
+    fn draw_series(&self) {
+        let g = &self.g;
+        let hot = |id: Id| if self.hover == Some(id) { 1.0 } else { 0.0 };
+        let button = |id: Id, s: &str, a: f32| {
+            let Some(r) = self.series_rect(id) else { return };
+            let k = hot(id);
+            g.fill(r, 9.0, if k > 0.0 { rgba(0xffffff, 0.94 * a) } else { rgba(PANEL, 0.86 * a) });
+            g.text(s, Font::Center, r, rgba(if k > 0.0 { 0x111113 } else { 0xffffff }, a));
+        };
+        if let Some(c) = &self.coming {
+            let Some(r) = self.series_rect(Id::Blank) else { return };
+            g.fill(r, 12.0, rgba(PANEL, 0.96));
+            let left = c.at.saturating_duration_since(Instant::now()).as_secs_f32();
+            g.text(&trf("next_in", &[&left.ceil().max(1.0)]), Font::Text, R::new(r.x + 16.0, r.y + 10.0, r.w - 32.0, 22.0), rgba(0xffffff, 0.6));
+            let name = c.path.file_stem().unwrap_or_default().to_string_lossy();
+            g.text(&name, Font::Text, R::new(r.x + 16.0, r.y + 32.0, r.w - 32.0, 24.0), rgba(0xffffff, 0.96));
+            g.fill(R::new(r.x + 16.0, r.y + 62.0, r.w - 32.0, 3.0), 1.5, rgba(0xffffff, 0.16));
+            g.fill(R::new(r.x + 16.0, r.y + 62.0, (r.w - 32.0) * (1.0 - left / c.wait).clamp(0.01, 1.0), 3.0), 1.5, rgba(0xffffff, 0.9));
+            for (id, s) in [(Id::NextNow, "watch_now"), (Id::NextNo, "cancel")] {
+                let Some(b) = self.series_rect(id) else { continue };
+                g.fill(b, 8.0, rgba(0xffffff, 0.12 + 0.82 * hot(id)));
+                g.text(tr(s), Font::Center, b, rgba(if hot(id) > 0.0 { 0x111113 } else { 0xffffff }, 1.0));
+            }
+        } else if let Some((s, _)) = self.skip_now.filter(|_| self.settings.is_none() && !self.menu) {
+            button(Id::Skip, self.skip_name(s.end), if self.skip_shown() { 1.0 } else { self.alpha });
+        }
+    }
+
+    fn skip_name(&self, end: bool) -> &'static str {
+        match end {
+            true if self.next_episode().is_some() => tr("next_ep"),
+            true => tr("skip_ed"),
+            _ => tr("skip_op"),
+        }
+    }
+
+    /// Место кнопок сериала; Blank: само окошко следующей серии.
+    fn series_rect(&self, id: Id) -> Option<R> {
+        let (w, h) = self.size();
+        if id == Id::Skip {
+            let (s, _) = self.skip_now?;
+            let bw = (self.g.width(self.skip_name(s.end), Font::Center) + 36.0).min(w - 28.0).round();
+            return Some(R::new(w - 20.0 - bw, h - 118.0, bw, 38.0));
+        }
+        self.coming.as_ref()?;
+        let bw = 360.0f32.min(w - 28.0);
+        let r = R::new(w - 20.0 - bw, (h - 206.0).max(36.0), bw, 118.0);
+        let half = (r.w - 40.0) / 2.0;
+        Some(match id {
+            Id::NextNow => R::new(r.x + 16.0, r.y + 76.0, half, 30.0),
+            Id::NextNo => R::new(r.x + 24.0 + half, r.y + 76.0, half, 30.0),
+            _ => r,
+        })
+    }
+
     /// Окошко перехода ко времени.
+    fn draw_naming(&self, n: &crate::app::marks::Naming) {
+        let (g, a, (w, h)) = (&self.g, self.alpha, self.size());
+        let r = R::new(((w - 380.0) / 2.0).round(), ((h - 134.0) / 2.0).round(), 380.0, 134.0);
+        g.fill(r, 12.0, rgba(PANEL, a));
+        g.text(&format!("{}  ·  {}", tr("mark_set"), files::time(n.at)), Font::Center, R::new(r.x, r.y + 12.0, r.w, 24.0), rgba(0xffffff, 0.6 * a));
+        let room = R::new(r.x + 20.0, r.y + 48.0, r.w - 40.0, 34.0);
+        g.fill(room, 7.0, rgba(0xffffff, 0.08 * a));
+        // Длинное имя: видно конец, который и набирают.
+        let mut s = format!("{}|", n.text);
+        while g.width(&s, Font::Text) > room.w - 24.0 {
+            s.remove(0);
+        }
+        let empty = n.text.is_empty();
+        g.text(if empty { tr("mark_tip") } else { &s }, Font::Text, R::new(room.x + 12.0, room.y, room.w - 24.0, room.h), rgba(0xffffff, if empty { 0.4 } else { 1.0 } * a));
+        g.text(tr("mark_keys"), Font::Center, R::new(r.x, r.y + 96.0, r.w, 24.0), rgba(0xffffff, 0.6 * a));
+    }
+
     fn draw_ask(&self, s: &str) {
         let (g, a, (w, h)) = (&self.g, self.alpha, self.size());
         let r = R::new(((w - 300.0) / 2.0).round(), ((h - 150.0) / 2.0).round(), 300.0, 150.0);
@@ -760,6 +938,10 @@ impl App {
                 g.fill(r, 8.0, white(if on { 0.92 } else { 0.06 + 0.1 * glow }));
                 g.text(lang::ALL[n as usize].name, Font::Center, r, if on { rgba(0x141416, a) } else { white(0.9) });
             }
+            Id::Queue => {
+                let ink = self.lit(r, 20.0, 0.14, glow);
+                g.text(tr("last_queue"), Font::Center, r, ink);
+            }
             Id::Open if self.path.is_none() => {
                 g.fill(r, 20.0, rgba(0xffffff, if hot { 1.0 } else { 0.92 } * a));
                 g.text(tr("open"), Font::Center, r, rgba(0x141416, a));
@@ -779,6 +961,11 @@ impl App {
                         g.fill(R::new(x - 1.0, r.y + (r.h - hh) / 2.0, 2.0, hh), 0.5, white(1.0));
                     }
                 }
+                for (s, _) in self.marks.iter().filter(|m| d > 0.0 && m.0 <= d) {
+                    // Закладки: голубые точки над полосой.
+                    let x = r.x + r.w * (s / d) as f32;
+                    g.fill(R::new(x - 3.0, r.y + r.h / 2.0 - 11.0, 6.0, 6.0), 3.0, rgba(0x5ac8fa, a));
+                }
                 if let Some((s, e)) = self.ab.filter(|_| d > 0.0) {
                     // Повторяемый фрагмент: скобка под полосой.
                     let c = rgba(0xffb340, a);
@@ -794,8 +981,8 @@ impl App {
                     let at = self.seek_at(self.mouse.0);
                     let mut s = files::time(at);
                     let mut bw = 64.0;
-                    if let Some(n) = self.chapter_at(at) {
-                        s = format!("{}  ·  {s}", self.chapter_name(n));
+                    if let Some(name) = self.mark_near(self.mouse.0).map(|n| self.mark_name(n)).or_else(|| Some(self.chapter_name(self.chapter_at(at)?))) {
+                        s = format!("{name}  ·  {s}");
                         bw = (28.0 + g.width(&s, Font::Center)).clamp(64.0, 320.0);
                     }
                     let place = |w: f32, h: f32| R::new((self.mouse.0 - w / 2.0).clamp(8.0, (self.size().0 - w - 8.0).max(8.0)).round(), r.y - 4.0 - h, w, h);
@@ -833,7 +1020,7 @@ impl App {
             }
             Id::Tab(n) => {
                 let t = &TABS[n as usize];
-                let on = self.settings == Some(n);
+                let on = self.settings == Some(n) && self.hunt.is_empty();
                 g.fill(r, 8.0, white(if on { 0.12 } else { 0.08 * glow }));
                 if on {
                     g.fill(R::new(r.x, r.y + 10.0, 3.0, r.h - 20.0), 1.5, white(0.95));
@@ -847,15 +1034,28 @@ impl App {
                 g.fill(r, 8.0, white(0.12 * glow));
                 g.text("\u{E8BB}", Font::SmallIcon, r, ink);
             }
-            Id::ListAdd | Id::ListSave => {
+            Id::ListAdd | Id::ListSave | Id::ListFind | Id::ListSort | Id::ListMix => {
                 g.fill(r, 7.0, white(0.14 * glow));
-                g.text(if id == Id::ListAdd { "\u{E710}" } else { "\u{E74E}" }, Font::SmallIcon, r, white(0.75 + 0.25 * glow));
+                let icon = match id {
+                    Id::ListAdd => "\u{E710}",
+                    Id::ListSave => "\u{E74E}",
+                    Id::ListFind => "\u{E721}",
+                    Id::ListSort => "\u{E8CB}",
+                    _ => "\u{E8B1}",
+                };
+                g.text(icon, Font::SmallIcon, r, white(0.75 + 0.25 * glow));
             }
             Id::Drop(n) => {
                 // Крестик виден только в строке под мышью.
-                if hot || self.hover == Some(Id::Row(n)) {
+                if hot || matches!(self.hover, Some(Id::Row(k) | Id::Pen(k)) if k == n) {
                     g.fill(r, 14.0, white(0.2 * glow));
                     g.text("\u{E8BB}", Font::SmallIcon, r, ink);
+                }
+            }
+            Id::Pen(n) => {
+                if hot || matches!(self.hover, Some(Id::Row(k) | Id::Drop(k)) if k == n) {
+                    g.fill(r, 14.0, white(0.2 * glow));
+                    g.text("\u{E70F}", Font::SmallIcon, r, ink);
                 }
             }
             Id::Recent(n) => {
@@ -884,11 +1084,34 @@ impl App {
                     Item::ListHead => {
                         let at = self.list.iter().position(|p| Some(p) == self.path.as_ref()).map_or(1, |n| n + 1);
                         let s = format!("{}  ·  {}", if self.own_list { tr("queue") } else { tr("folder") }, trf("of", &[&at, &self.list.len()]));
-                        return g.text(&s, Font::Text, R::new(r.x + 12.0, r.y, r.w - 84.0, r.h), white(0.5));
+                        return g.text(&s, Font::Text, R::new(r.x + 12.0, r.y, r.w - if self.list.len() > 2 { 180.0 } else { 84.0 }, r.h), white(0.5));
                     }
+                    Item::FindHead => {
+                        g.text("\u{E721}", Font::SmallIcon, R::new(r.x + 4.0, r.y, 28.0, r.h), white(0.6));
+                        let room = R::new(r.x + 34.0, r.y, r.w - 104.0, r.h);
+                        let q = if self.find.is_empty() { tr("find_tip").to_string() } else { format!("{}|", self.find) };
+                        g.text(&q, Font::Text, room, white(if self.find.is_empty() { 0.45 } else { 1.0 }));
+                        return g.text(&self.hits.len().to_string(), Font::Center, R::new(r.x + r.w - 64.0, r.y, 60.0, r.h), white(0.5));
+                    }
+                    Item::Cue(k) => {
+                        let Some((t, s)) = self.hits.get(k).and_then(|i| self.said.get(*i as usize)) else { return };
+                        name = format!("{}   {s}", files::time(*t)).into();
+                        (&*name, false)
+                    }
+                    Item::Sub2(k) => match k {
+                        None => (tr("subs_none"), self.sub2.is_none()),
+                        Some(k) => {
+                            name = self.subs[k].0.to_string().into();
+                            (&*name, self.sub2 == Some(k))
+                        }
+                    },
                     Item::File(k) => {
                         name = self.list[k].file_name().unwrap_or_default().to_string_lossy();
                         (&*name, Some(&self.list[k]) == self.path.as_ref())
+                    }
+                    Item::Mark(k) => {
+                        name = format!("{}   {}", files::time(self.marks[k].0), self.mark_name(k)).into();
+                        (&*name, false)
                     }
                     Item::Device(k) => (self.devices[k].1.as_str(), k == self.device_at()),
                     Item::Recent(k) => {
@@ -924,6 +1147,17 @@ impl App {
                         Cmd::Delete => (tr("delete"), false),
                         Cmd::Sound => (tr("device"), false),
                         Cmd::Goto => (tr("goto"), false),
+                        Cmd::Find => (tr("find"), false),
+                        Cmd::Marks => (tr("marks"), false),
+                        Cmd::AddMark => (tr("mark_add"), false),
+                        Cmd::Tools => (tr("tools"), false),
+                        Cmd::Cut => (tr("cut"), false),
+                        Cmd::Exact => (tr("exact"), false),
+                        Cmd::Sheet => (tr("sheet"), false),
+                        Cmd::SubMark => (tr(if self.sub_mark.is_some() { "sync_2" } else { "sync_1" }), false),
+                        Cmd::SubSave => (tr("sync_save"), false),
+                        Cmd::Intro | Cmd::Outro => (self.part_name(c), false),
+                        Cmd::Queue => (tr("last_queue"), false),
                         Cmd::Recent => (tr("recents"), false),
                     },
                 };
@@ -936,9 +1170,11 @@ impl App {
                         Cmd::Settings => Some(Do::Settings),
                         Cmd::Recent => Some(Do::Recent),
                         Cmd::Goto => Some(Do::Goto),
+                        Cmd::Find => Some(Do::Find),
                         Cmd::Sound => Some(Do::Device),
                         Cmd::Delete => Some(Do::Delete),
-                        Cmd::Reveal => None,
+                        Cmd::Reveal | Cmd::Intro | Cmd::Outro | Cmd::Queue | Cmd::SubMark | Cmd::SubSave | Cmd::Marks | Cmd::Tools | Cmd::Cut | Cmd::Exact | Cmd::Sheet => None,
+                        Cmd::AddMark => Some(Do::Mark),
                     },
                     _ => None,
                 };
@@ -949,7 +1185,7 @@ impl App {
                 if on {
                     g.text(if file { "\u{E768}" } else { "\u{E73E}" }, Font::SmallIcon, R::new(r.x + 4.0, r.y, 28.0, r.h), white(1.0));
                 }
-                g.text(text, Font::Text, R::new(r.x + 34.0, r.y, r.w - if file { 70.0 } else { 44.0 }, r.h), white(if on { 1.0 } else { 0.86 }));
+                g.text(text, Font::Text, R::new(r.x + 34.0, r.y, r.w - if file { 70.0 } else if matches!(*it, Item::Mark(_)) { 102.0 } else { 44.0 }, r.h), white(if on { 1.0 } else { 0.86 }));
                 // Черта между быстрыми настройками, действиями и окном настроек.
                 let group = |it: &Item| match it {
                     Item::Do(Cmd::Settings | Cmd::Recent) => 2,

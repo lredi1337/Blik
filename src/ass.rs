@@ -17,16 +17,23 @@ pub struct Look {
     pub underline: bool,
     pub strike: bool,
     pub fill: Color,
+    /// Цвет ещё не спетых слов.
+    pub second: Color,
     pub edge: Color,
     pub shade: Color,
-    pub border: f32,
-    pub shadow: f32,
+    /// Обводка по ширине и по высоте.
+    pub border: Point,
+    /// Сдвиг тени вправо и вниз.
+    pub shadow: Point,
+    /// Размытие краёв: теги blur и be.
+    pub blur: f32,
+    pub soft: f32,
     pub sx: f32,
     pub sy: f32,
     pub spacing: f32,
-    /// Повороты вокруг осей X, Y, Z в градусах и наклон.
+    /// Повороты вокруг осей X, Y, Z в градусах и наклоны: вбок и вверх.
     pub turn: [f32; 3],
-    pub shear: f32,
+    pub shear: Point,
     /// Непрозрачная плашка вместо обводки.
     pub boxed: bool,
 }
@@ -41,15 +48,18 @@ impl Default for Look {
             underline: false,
             strike: false,
             fill: [1.0; 4],
+            second: [1.0, 0.0, 0.0, 1.0],
             edge: [0.0, 0.0, 0.0, 1.0],
             shade: [0.0, 0.0, 0.0, 1.0],
-            border: 2.0,
-            shadow: 2.0,
+            border: [2.0; 2],
+            shadow: [2.0; 2],
+            blur: 0.0,
+            soft: 0.0,
             sx: 1.0,
             sy: 1.0,
             spacing: 0.0,
             turn: [0.0; 3],
-            shear: 0.0,
+            shear: [0.0; 2],
             boxed: false,
         }
     }
@@ -64,14 +74,17 @@ impl Look {
     fn toward(&mut self, b: &Look, k: f32) {
         let one = |a: &mut f32, b: f32| *a += (b - *a) * k;
         one(&mut self.size, b.size);
-        one(&mut self.border, b.border);
-        one(&mut self.shadow, b.shadow);
+        one(&mut self.blur, b.blur);
+        one(&mut self.soft, b.soft);
         one(&mut self.sx, b.sx);
         one(&mut self.sy, b.sy);
         one(&mut self.spacing, b.spacing);
-        one(&mut self.shear, b.shear);
+        self.border = mix(self.border, b.border, k);
+        self.shear = mix(self.shear, b.shear, k);
         self.turn = mix(self.turn, b.turn, k);
+        self.shadow = mix(self.shadow, b.shadow, k);
         self.fill = mix(self.fill, b.fill, k);
+        self.second = mix(self.second, b.second, k);
         self.edge = mix(self.edge, b.edge, k);
         self.shade = mix(self.shade, b.shade, k);
     }
@@ -107,6 +120,8 @@ pub struct Doc {
     wrap: u8,
     /// Обводка растёт вместе с видео.
     pub scaled: bool,
+    /// Сдвигать соседние буквы вроде «AV»: только если просят, как в эталоне.
+    pub kern: bool,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -115,6 +130,45 @@ pub struct Seg {
     pub text: String,
     /// Не ноль: в text команды рисунка, а это их масштаб.
     pub draw: f32,
+    /// На сколько рисунок опущен относительно строки.
+    pub low: f32,
+    pub sing: Option<Sing>,
+}
+
+/// Слог караоке: когда поётся, в миллисекундах от начала реплики.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Sing {
+    from: f32,
+    to: f32,
+    pub how: Way,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Way {
+    /// Цвет меняется сразу.
+    Jump,
+    /// Цвет заливает слог слева направо.
+    Sweep,
+    /// До своей очереди слог без обводки.
+    Edge,
+}
+
+impl Sing {
+    /// Какая доля слога спета.
+    pub fn done(&self, t: f32) -> f32 {
+        match self.how {
+            Way::Sweep if self.to > self.from => ((t - self.from) / (self.to - self.from)).clamp(0.0, 1.0),
+            _ if t >= self.from => 1.0,
+            _ => 0.0,
+        }
+    }
+}
+
+/// Маска из контура.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Mask {
+    pub draw: f32,
+    pub path: String,
 }
 
 /// Реплика на заданный момент.
@@ -128,12 +182,20 @@ pub struct Line {
     pub origin: Option<Point>,
     fade: Option<[f32; 7]>,
     pub clip: Option<[f32; 4]>,
+    pub mask: Option<Mask>,
+    /// Маска наоборот: показывать всё, кроме неё.
+    pub hole: bool,
     pub segs: Vec<Seg>,
     /// Есть плавные изменения вида, разбирать надо на каждый кадр.
     pub live: bool,
 }
 
 impl Line {
+    /// Насколько спета вся реплика: меняется, только когда есть что перерисовать.
+    pub fn sung(&self, t: f32) -> f32 {
+        self.segs.iter().filter_map(|s| s.sing).map(|s| s.done(t)).sum()
+    }
+
     /// Точка привязки и непрозрачность; t и len в миллисекундах от начала реплики.
     pub fn at(&self, t: f32, len: f32) -> (Option<Point>, f32) {
         let pos = match self.path {
@@ -182,7 +244,7 @@ fn color(s: &str) -> Color {
     [r, g, b, 1.0 - (v >> 24) as f32 / 255.0]
 }
 
-fn stamp(s: &str) -> Option<f64> {
+pub fn stamp(s: &str) -> Option<f64> {
     s.trim().split(':').try_fold(0.0, |t, p| Some(t * 60.0 + p.parse::<f64>().ok()?)).filter(|t| t.is_finite())
 }
 
@@ -206,7 +268,7 @@ pub fn is_ass(s: &str) -> bool {
 impl Doc {
     pub fn parse(src: String) -> Doc {
         let (mut styles, mut events, mut fields): (Vec<Style>, Vec<Event>, Vec<String>) = Default::default();
-        let (mut x, mut y, mut wrap, mut scaled, mut part, mut old) = (0.0, 0.0, 0, false, String::new(), false);
+        let (mut x, mut y, mut wrap, mut scaled, mut part, mut old, mut kern) = (0.0, 0.0, 0, false, String::new(), false, false);
         let base = src.as_ptr() as usize;
         for l in src.lines() {
             let l = l.trim();
@@ -223,6 +285,7 @@ impl Doc {
                     "playresy" => y = num(v).unwrap_or(0.0),
                     "wrapstyle" => wrap = num(v).unwrap_or(0.0) as u8,
                     "scaledborderandshadow" => scaled = v.trim().eq_ignore_ascii_case("yes") || v.trim() == "1",
+                    "kerning" => kern = v.trim().eq_ignore_ascii_case("yes") || v.trim() == "1",
                     _ => {}
                 }
                 continue;
@@ -250,15 +313,18 @@ impl Doc {
                         underline: n("underline", 0.0) != 0.0,
                         strike: n("strikeout", 0.0) != 0.0,
                         fill: color(get("primarycolour")),
+                        second: color(get("secondarycolour")),
                         edge: color(get(if old { "backcolour" } else { "outlinecolour" })),
                         shade: color(get("backcolour")),
-                        border: n("outline", 2.0).max(0.0),
-                        shadow: n("shadow", 0.0).max(0.0),
+                        border: [n("outline", 2.0).max(0.0); 2],
+                        shadow: [n("shadow", 0.0).max(0.0); 2],
+                        blur: 0.0,
+                        soft: 0.0,
                         sx: n("scalex", 100.0) / 100.0,
                         sy: n("scaley", 100.0) / 100.0,
                         spacing: n("spacing", 0.0),
                         turn: [0.0, 0.0, n("angle", 0.0)],
-                        shear: 0.0,
+                        shear: [0.0; 2],
                         boxed: n("borderstyle", 1.0) == 3.0,
                     },
                 });
@@ -300,7 +366,7 @@ impl Doc {
             (false, true) => [if y == 1024.0 { 1280.0 } else { y / 0.75 }, y],
             _ => [384.0, 288.0],
         };
-        Doc { src, styles, events, reach, size, wrap: wrap.min(3), scaled }
+        Doc { src, styles, events, reach, size, wrap: wrap.min(3), scaled, kern }
     }
 
     /// Номера реплик на момент t в порядке рисования.
@@ -326,12 +392,19 @@ impl Doc {
         v.join("\n")
     }
 
+    /// Текст реплики одной строкой.
+    pub fn said(&self, i: usize) -> String {
+        let l = self.line(i, self.events[i].start);
+        let s: String = l.segs.iter().filter(|s| s.draw == 0.0).map(|s| s.text.as_str()).collect();
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Разбирает реплику i на момент t.
     pub fn line(&self, i: usize, t: f64) -> Line {
         let e = &self.events[i];
         let st = &self.styles[e.style];
-        let mut c = Reader { doc: self, base: &st.look, t: ((t - e.start) * 1000.0) as f32, len: ((e.end - e.start) * 1000.0) as f32, draw: 0.0, deep: 0 };
-        let mut l = Line { align: st.align, wrap: self.wrap, pos: None, path: None, origin: None, fade: None, clip: None, segs: vec![], live: false };
+        let mut c = Reader { doc: self, base: &st.look, t: ((t - e.start) * 1000.0) as f32, len: ((e.end - e.start) * 1000.0) as f32, draw: 0.0, low: 0.0, deep: 0, sing: None, sang: 0.0 };
+        let mut l = Line { align: st.align, wrap: self.wrap, pos: None, path: None, origin: None, fade: None, clip: None, mask: None, hole: false, segs: vec![], live: false };
         let mut look = st.look.clone();
         let mut rest = &self.src[e.text.clone()];
         while !rest.is_empty() {
@@ -342,13 +415,13 @@ impl Doc {
                 rest = &rest[n + 1..];
                 continue;
             }
-            let n = rest.char_indices().skip(1).find(|c| c.1 == '{').map_or(rest.len(), |c| c.0);
+            let n = rest.char_indices().skip(1).find(|c| c.1 == '{' && rest.as_bytes()[c.0 - 1] != b'\\').map_or(rest.len(), |c| c.0);
             let (raw, tail) = rest.split_at(n);
             rest = tail;
-            let text = if c.draw > 0.0 { raw.into() } else { raw.replace("\\N", "\n").replace("\\n", if l.wrap == 2 { "\n" } else { " " }).replace("\\h", "\u{a0}") };
+            let text = if c.draw > 0.0 { raw.into() } else { raw.replace("\\N", "\n").replace("\\n", if l.wrap == 2 { "\n" } else { " " }).replace("\\h", "\u{a0}").replace("\\{", "{").replace("\\}", "}") };
             match l.segs.last_mut() {
-                Some(s) if s.look == look && s.draw == c.draw => s.text.push_str(&text),
-                _ => l.segs.push(Seg { look: look.clone(), text, draw: c.draw }),
+                Some(s) if s.look == look && s.draw == c.draw && s.sing == c.sing => s.text.push_str(&text),
+                _ => l.segs.push(Seg { look: look.clone(), text, draw: c.draw, low: c.low, sing: c.sing }),
             }
         }
         l
@@ -368,8 +441,12 @@ struct Reader<'a> {
     t: f32,
     len: f32,
     draw: f32,
+    low: f32,
     /// Вложенность \t: в испорченном файле она бывает любой.
     deep: u8,
+    /// Нынешний слог и время, до которого слоги уже расписаны.
+    sing: Option<Sing>,
+    sang: f32,
 }
 
 impl Reader<'_> {
@@ -429,25 +506,46 @@ impl Reader<'_> {
             "u" => look.underline = flag(base.underline),
             "s" => look.strike = flag(base.strike),
             "c" | "1c" => paint(&mut look.fill, base.fill),
+            "2c" => paint(&mut look.second, base.second),
             "3c" => paint(&mut look.edge, base.edge),
             "4c" => paint(&mut look.shade, base.shade),
             "1a" => fade(&mut look.fill, base.fill),
+            "2a" => fade(&mut look.second, base.second),
             "3a" => fade(&mut look.edge, base.edge),
             "4a" => fade(&mut look.shade, base.shade),
             "alpha" => {
                 fade(&mut look.fill, base.fill);
+                fade(&mut look.second, base.second);
                 fade(&mut look.edge, base.edge);
                 fade(&mut look.shade, base.shade);
             }
-            "bord" | "xbord" | "ybord" => look.border = v.unwrap_or(base.border).max(0.0),
-            "shad" | "xshad" | "yshad" => look.shadow = v.unwrap_or(base.shadow).max(0.0),
+            "bord" => look.border = v.map_or(base.border, |v| [v.max(0.0); 2]),
+            "xbord" => look.border[0] = v.unwrap_or(base.border[0]).max(0.0),
+            "ybord" => look.border[1] = v.unwrap_or(base.border[1]).max(0.0),
+            "shad" => look.shadow = v.map_or(base.shadow, |v| [v.max(0.0); 2]),
+            "xshad" => look.shadow[0] = v.unwrap_or(base.shadow[0]),
+            "yshad" => look.shadow[1] = v.unwrap_or(base.shadow[1]),
+            "blur" => look.blur = v.unwrap_or(0.0).clamp(0.0, 100.0),
+            "be" => look.soft = v.unwrap_or(0.0).clamp(0.0, 127.0),
+            "k" | "K" | "kf" | "ko" => {
+                let from = self.sang;
+                self.sang += v.unwrap_or(100.0) * 10.0;
+                let how = match name {
+                    "k" => Way::Jump,
+                    "ko" => Way::Edge,
+                    _ => Way::Sweep,
+                };
+                self.sing = Some(Sing { from, to: self.sang, how });
+            }
             "fscx" => look.sx = v.map_or(base.sx, |v| v / 100.0).max(0.0),
             "fscy" => look.sy = v.map_or(base.sy, |v| v / 100.0).max(0.0),
             "fsp" => look.spacing = v.unwrap_or(base.spacing),
             "fr" | "frz" => look.turn[2] = v.unwrap_or(base.turn[2]),
             "frx" => look.turn[0] = v.unwrap_or(0.0),
             "fry" => look.turn[1] = v.unwrap_or(0.0),
-            "fax" => look.shear = v.unwrap_or(0.0),
+            "fax" => look.shear[0] = v.unwrap_or(0.0).clamp(-100.0, 100.0),
+            "fay" => look.shear[1] = v.unwrap_or(0.0).clamp(-100.0, 100.0),
+            "pbo" => self.low = v.unwrap_or(0.0),
             "p" => self.draw = v.filter(|v| *v >= 1.0).map_or(0.0, |v| 0.5f32.powi(v as i32 - 1)),
             "q" => l.wrap = v.map_or(self.doc.wrap, |v| (v as u8).min(3)),
             "an" => l.align = v.map(|v| v as u8).filter(|v| (1..=9).contains(v)).unwrap_or(l.align),
@@ -467,7 +565,18 @@ impl Reader<'_> {
                     l.fade = Some([255.0, 0.0, 255.0, 0.0, a, self.len - b, self.len]);
                 }
             }
-            "clip" => l.clip = list.first_chunk().copied().or(l.clip),
+            "clip" | "iclip" => {
+                let (draw, path) = match inner.split_once(',') {
+                    Some((k, p)) if p.contains('m') => (num(k).unwrap_or(1.0), p),
+                    _ => (1.0, inner),
+                };
+                if path.contains('m') {
+                    (l.mask, l.clip) = (Some(Mask { draw: 0.5f32.powf(draw.clamp(1.0, 20.0) - 1.0), path: path.into() }), None);
+                } else if let Some(r) = list.first_chunk() {
+                    (l.clip, l.mask) = (Some(*r), None);
+                }
+                l.hole = name == "iclip";
+            }
             "t" => {
                 l.live = true;
                 let Some(n) = inner.find('\\') else { return };
@@ -503,31 +612,60 @@ pub enum Step {
     Curve(Point, Point, Point),
 }
 
-/// Команды рисунка: m, n, l, b. Сплайны (s, p) упрощаются до линий.
+/// Команды рисунка: m, n, l, b; s, p и c это сплайн, его переводим в обычные кривые.
 pub fn drawing(s: &str) -> Vec<Step> {
     let (mut v, mut cmd, mut pts, mut half) = (vec![], ' ', Vec::<Point>::new(), None);
+    let (mut now, mut spline) = ([0.0; 2], Vec::<Point>::new());
     for w in s.split_whitespace().take(40_000) {
         if let Some(n) = num(w) {
             let Some(x) = half.take() else {
                 half = Some(n);
                 continue;
             };
-            pts.push([x, n]);
+            now = [x, n];
+            pts.push(now);
             match cmd {
-                'm' | 'n' => v.push(Step::Move([x, n])),
+                'm' | 'n' => v.push(Step::Move(now)),
                 'b' if pts.len() < 3 => continue,
                 'b' => v.push(Step::Curve(pts[0], pts[1], pts[2])),
-                'l' | 's' | 'p' => v.push(Step::Line([x, n])),
+                'l' => v.push(Step::Line(now)),
+                's' | 'p' => bow(&mut v, &mut spline, now),
                 _ => {}
             }
             pts.clear();
         } else {
             cmd = w.chars().next().unwrap_or(' ');
+            match cmd {
+                'p' if !spline.is_empty() => {}
+                // Замкнуть сплайн: он проходит через свои первые точки ещё раз.
+                'c' => {
+                    for p in spline.iter().take(3).copied().collect::<Vec<_>>() {
+                        bow(&mut v, &mut spline, p);
+                    }
+                    spline.clear();
+                }
+                _ => spline = vec![now],
+            }
             pts.clear();
             half = None;
         }
     }
     v
+}
+
+/// Добавляет точку сплайна; каждые четыре подряд дают один изгиб.
+fn bow(v: &mut Vec<Step>, all: &mut Vec<Point>, p: Point) {
+    all.push(p);
+    let Some(&[a, b, c, d]) = all.last_chunk() else { return };
+    let at = |k: [f32; 4]| [0, 1].map(|i| (a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3]) / 6.0);
+    if all.len() == 4 {
+        let from = at([1.0, 4.0, 1.0, 0.0]);
+        match v.last_mut() {
+            Some(Step::Move(m)) => *m = from,
+            _ => v.push(Step::Line(from)),
+        }
+    }
+    v.push(Step::Curve(at([0.0, 4.0, 2.0, 0.0]), at([0.0, 2.0, 4.0, 0.0]), at([0.0, 1.0, 4.0, 1.0])));
 }
 
 #[cfg(test)]
@@ -544,7 +682,7 @@ mod tests {
         assert_eq!(l.segs.len(), 2);
         assert_eq!((&*l.segs[0].text, &*l.segs[1].text), ("Привет", ", \nмир, да"));
         let k = &l.segs[0].look;
-        assert_eq!((&*k.font, k.size, k.weight, k.italic, k.border), ("Georgia", 40.0, 700, true, 3.0));
+        assert_eq!((&*k.font, k.size, k.weight, k.italic, k.border), ("Georgia", 40.0, 700, true, [3.0; 2]));
         assert_eq!(k.edge, [0x33 as f32 / 255.0, 0x22 as f32 / 255.0, 0x11 as f32 / 255.0, 1.0]);
         assert!((k.shade[3] - 0.498).abs() < 0.01);
         assert_eq!((d.plain(1.0), d.plain(3.0)), ("Привет, \nмир, да".into(), String::new()));
@@ -554,7 +692,7 @@ mod tests {
         let l = doc("{\\an7\\pos(10,20.5)\\bord1.5\\b0\\c&H0000FF&\\1a&H80&\\fnComic Sans MS\\fs+5\\frz-30\\fad(200,400)\\clip(1,2,3,4)}A{\\rЗнак}B{\\fs}").line(0, 1.0);
         let k = &l.segs[0].look;
         assert_eq!((l.align, l.pos, l.clip), (7, Some([10.0, 20.5]), Some([1.0, 2.0, 3.0, 4.0])));
-        assert_eq!((k.border, k.weight, &*k.font, k.size, k.turn[2]), (1.5, 400, "Comic Sans MS", 60.0, -30.0));
+        assert_eq!((k.border, k.weight, &*k.font, k.size, k.turn[2]), ([1.5; 2], 400, "Comic Sans MS", 60.0, -30.0));
         assert_eq!(k.fill[..3], [1.0, 0.0, 0.0]);
         assert!((k.fill[3] - 0.498).abs() < 0.01);
         assert_eq!((&*l.segs[1].look.font, l.segs[1].look.size), ("Arial", 20.0));
@@ -582,6 +720,28 @@ mod tests {
         let d = doc(&format!("{{{}}}а", "\\t(".repeat(100_000)));
         assert_eq!(d.plain(1.0), "а");
         assert!(Doc::parse("мусор: да\n[Events]\nDialogue: x".into()).events.is_empty());
+    }
+    #[test]
+    fn sings_and_masks() {
+        let l = doc("{\\2c&H00FF00&\\k50}раз{\\kf100}два{\\ko20}три").line(0, 1.0);
+        assert_eq!(l.segs.len(), 3);
+        assert_eq!(l.segs[0].look.second[..3], [0.0, 1.0, 0.0]);
+        assert_eq!([0.0, 400.0, 1000.0, 1500.0, 1700.0].map(|t| l.sung(t)), [1.0, 1.0, 1.5, 3.0, 3.0]);
+        let l = doc("{\\iclip(2,m 0 0 l 10 0 10 10)\\blur3\\be2\\shad4\\yshad-1}А").line(0, 1.0);
+        let m = l.mask.unwrap();
+        assert_eq!((m.draw, l.hole, drawing(&m.path).len()), (0.5, true, 3));
+        let k = &l.segs[0].look;
+        assert_eq!((k.blur, k.soft, k.shadow), (3.0, 2.0, [4.0, -1.0]));
+    }
+    #[test]
+    fn bends_and_escapes() {
+        let l = doc("{\\fax0.5\\fay-0.2\\xbord4\\p1\\pbo7}m 0 0{\\p0}а \\{б\\}").line(0, 1.0);
+        let k = &l.segs[0].look;
+        assert_eq!((k.shear, k.border, l.segs[0].low, &*l.segs[1].text), ([0.5, -0.2], [4.0, 3.0], 7.0, "а {б}"));
+        // Замкнутый сплайн из пяти точек это пять изгибов, и начинается он там же, где кончается.
+        let v = drawing("m 0 0 s 100 0 200 100 100 200 0 100 c");
+        let (Some(Step::Move(a)), Some(Step::Curve(_, _, b))) = (v.first(), v.last()) else { panic!("{v:?}") };
+        assert!(v.len() == 6 && (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01, "{v:?}");
     }
     #[test]
     fn finds_active() {
