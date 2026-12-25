@@ -23,7 +23,7 @@ English · [Русский](README.ru.md)
 
 ## Status
 
-The code here is **1.0.0 RC1**, and it is still being tested. The download button gives the latest published version, which is older and does not have everything described below. To try the new version now, [build it yourself](#building).
+The newest version is **1.0.0 RC1**, a preview that is still being tested: [download it here](https://github.com/lredi1337/Blik/releases/tag/v1.0.0-rc.1). The download button above gives the stable 0.1.0, which is older and does not have everything described below.
 
 New since the first version:
 
