@@ -1,6 +1,6 @@
 [package]
 name = "blik"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 edition = "2024"
 description = "A small, fast video, music and photo player for Windows"
 authors = ["lredi1337"]

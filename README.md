@@ -23,9 +23,9 @@ English · [Русский](README.ru.md)
 
 ## Status
 
-The newest version is **1.0.0 RC1**, a preview that is still being tested: [download it here](https://github.com/lredi1337/Blik/releases/tag/v1.0.0-rc.1). The download button above gives the stable 0.1.0, which is older and does not have everything described below.
+The current version is **1.0.0**. Next come fixes rather than new features: if something goes wrong, please open an [issue](https://github.com/lredi1337/Blik/issues).
 
-New since the first version:
+New since 0.1.0:
 
 - own H.264 and HEVC decoding on the graphics card, and own reading of MKV and MP4: a Full HD film takes about a third of the memory it used to;
 - 4K at 60 frames per second, HDR and 10-bit colours, picture settings;
@@ -35,7 +35,7 @@ New since the first version:
 - a choice of what happens when everything has played, and command line options;
 - playback goes on by itself after a drive comes back, and your place survives a crash.
 
-RC1 has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; an earlier build played two videos and music for four hours straight with no memory leak, then survived four hours of the computer sleeping. An unbroken eight-hour run has not been done yet. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
+It has passed 1000 seeks, 500 file switches, 500 track changes and a set of damaged files; an earlier build played two videos and music for four hours straight with no memory leak, then survived four hours of the computer sleeping. An unbroken eight-hour run has not been done yet. Not tried yet: AMD graphics, Windows 10, a real HDR screen, several monitors. The full list of changes is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why Blik
 
@@ -60,7 +60,7 @@ You also get HDR shown correctly on ordinary screens, styled ASS and Blu-ray sub
 
 The same files played on the same laptop:
 
-| Memory in use | Blik 1.0.0 RC1 | MPC-HC 2.7.3 | VLC 3.0.23 |
+| Memory in use | Blik 1.0.0 | MPC-HC 2.7.3 | VLC 3.0.23 |
 |---|--:|--:|--:|
 | Full HD H.264 | **30 MB** | 64 MB | 218 MB |
 | Full HD H.264, reserved | **52 MB** | 98 MB | 262 MB |

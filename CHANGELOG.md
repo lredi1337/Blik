@@ -2,9 +2,9 @@
 
 Newest version first. Settings from older versions are kept; the previous `blik.ini` is saved as `blik-old.ini`.
 
-## 1.0.0-rc.1
+## 1.0.0
 
-Release candidate: no new features are planned before 1.0.0, only fixes.
+The same code as the 1.0.0 RC1 preview.
 
 **Playback**
 - Zoom into a video with Ctrl and the wheel, drag to move the picture, 0 to go back.
