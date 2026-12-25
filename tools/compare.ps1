@@ -22,7 +22,7 @@
 плеер играет (frames: сколько разных кадров он показал из положенных), куда попала перемотка и
 какого размера картинка. С обычным файлом эти столбцы пусты. Берите файл без звука или с тихим.
 #>
-param([string]$Exe = "$PSScriptRoot\..\target\release\blik.exe", [Parameter(Mandatory)][string]$File, [string]$Players = 'blik,mpc-hc,mpc-be,vlc,mpv', [string]$Dirs = '', [int]$Runs = 1, [int]$Seeks = 15, [int]$Fps = 24, [int]$Warm = 5, [switch]$Clean, [switch]$Visible, [string]$Shots = '')
+param([string]$Exe = "$PSScriptRoot\..\target\release\blik.exe", [Parameter(Mandatory)][string]$File, [string]$Players = 'blik,mpc-hc,mpc-be,vlc,mpv', [string]$Dirs = '', [switch]$Anyway, [int]$Runs = 1, [int]$Seeks = 15, [int]$Fps = 24, [int]$Warm = 5, [switch]$Clean, [switch]$Visible, [string]$Shots = '')
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies System.Drawing @'
 using System;using System.Collections.Generic;using System.Diagnostics;using System.Drawing;using System.Drawing.Imaging;using System.Text;using System.Threading;using System.Runtime.InteropServices;
@@ -141,6 +141,7 @@ $known = [ordered]@{
 }
 # Первая программа на новом рабочем столе получает лишние 2 МБ языковой панели: пусть это будет не плеер.
 function Mid($v) { $v = @($v | sort); $v[[int][Math]::Floor($v.Count / 2)] }
+. "$PSScriptRoot\quiet.ps1"
 $anchor = [Cp]::Start("$env:WINDIR\System32\charmap.exe"); Start-Sleep 1
 $music = $File -match '\.(mp3|flac|m4a|ogg|opus|wav|wma|aac)$'
 $sum = [ordered]@{}
@@ -150,6 +151,7 @@ try {
             $k = $known[$n]; $e = & $k.exe
             if (!$e) { if ($run -eq 1) { "$n - not found, skipped" }; continue }
             $free = Free; $script:tcp = $null
+            if (!$Anyway) { Wait-Quiet }
             $id = [Cp]::Start("`"$e`" " + ($k.args -f $File))
             # От запуска до первого кадра на экране; точность около 20 мс.
             $f = [Cp]::Watch($id, $(if ($music) { 1500 } else { 6000 }), $true, 0, 99999, $null)
@@ -170,6 +172,7 @@ try {
             if ($n -like 'mpc*') { [void][Cp]::Win($id, 0x111, 887, 0, 0, 0) } elseif ($n -eq 'mpv') { Pipe '{"command":["set_property","pause",false]}' } else { & $k.pause }
             $hit = 0; $lags = @()
             foreach ($i in 1..$Seeks) {
+                if (!$Anyway) { Stop-IfUsed }
                 $to = $i * 17 % 50; $w = [Diagnostics.Stopwatch]::StartNew(); & $k.seek $to
                 if ($marked) {
                     # Многие идут к ближайшему опорному кадру: полторы секунды в обе стороны годятся.

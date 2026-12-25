@@ -12,10 +12,17 @@
       -Test drive     диск отключили на ходу и вернули, тот же и другой с той же буквой
       -Test long      долгое воспроизведение (-Minutes, обычно 480)
       -Test all       всё, кроме long
+Если за компьютером смотрят видео или слушают музыку, проверка ждёт, а начатая останавливается;
+долгое воспроизведение ждёт только перед началом. -Anyway: не ждать.
 Код выхода 1, если найдена утечка, лишний процесс или плеер закрылся сам.
 #>
-param([string]$Exe = "$PSScriptRoot\..\target\release\blik.exe", [string]$Test = 'all', [int]$Count = 0, [int]$Minutes = 480, [string]$Media = "$env:TEMP\blik-stress-media")
+param([string]$Exe = "$PSScriptRoot\..\target\release\blik.exe", [string]$Test = 'all', [int]$Count = 0, [int]$Minutes = 480, [string]$Media = "$env:TEMP\blik-stress-media", [switch]$Anyway)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\quiet.ps1"
+if (!$Anyway) { Wait-Quiet }
+# Плееры и ffmpeg наследуют низкий приоритет: обычным программам они уступают.
+(Get-Process -Id $PID).PriorityClass = 'BelowNormal'
+function Mind { if (!$Anyway -and $Test -ne 'long') { Stop-IfUsed } }
 Add-Type @'
 using System;using System.Text;using System.Threading;using System.Runtime.InteropServices;
 public class Bk{
@@ -44,9 +51,9 @@ public static double[] Mem(int pid){var h=OpenProcess(0x1000,false,pid);if(h==In
 $script:bad = 0
 $box = Join-Path $env:TEMP "blik-stress-$PID"; New-Item -ItemType Directory $box | Out-Null
 Copy-Item $Exe "$box\blik.exe"
-function Ini { [IO.File]::WriteAllText("$box\blik.ini", "volume=0`nw=1280`nh=760`nmax=0`nlanguage=en`none_window=0`nresume=0`nnext=0`n") }
+function Ini { Mind; [IO.File]::WriteAllText("$box\blik.ini", "volume=0`nw=1280`nh=760`nmax=0`nlanguage=en`none_window=0`nresume=0`nnext=0`n") }
 function Play($f) { Ini; $q = [Bk]::Start("`"$box\blik.exe`" `"$f`""); Start-Sleep 3; $q }
-function Key($q, $k) { [void][Bk]::Post($q, 0x100, $k, 0) }
+function Key($q, $k) { Mind; [void][Bk]::Post($q, 0x100, $k, 0) }
 function Alive($q) { [bool](Get-Process -Id $q -EA 0) }
 function Kids($q) { @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$q" | ? Name -match '^ff') }
 function Now($q) { $m = [Bk]::Mem($q); $g = Get-Process -Id $q; [pscustomobject]@{ ram = $m[0]; commit = $m[1]; gdi = $m[2]; user = $m[3]; handles = $g.HandleCount; threads = $g.Threads.Count; cpu = $g.CPU } }

@@ -50,7 +50,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -120,6 +121,16 @@ static TASKBAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 /// Метка нашего сообщения WM_COPYDATA с путём к файлу.
 const OPEN: usize = 0x426c_696b;
 
+/// У каждого рабочего стола Windows своё имя: окна на чужом столе не видно, и ждать его незачем.
+fn mutex_name() -> HSTRING {
+    let mut n = [0u16; 64];
+    let desk = unsafe {
+        GetThreadDesktop(GetCurrentThreadId()).and_then(|d| GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(n.as_mut_ptr() as _), 128, None)).map(|_| PCWSTR(n.as_ptr()).to_string().unwrap_or_default()).unwrap_or_default()
+    };
+    // На обычном столе имя прежнее: так окно узнают и другие версии.
+    if desk.is_empty() || desk == "Default" { h!("Local\\BlikPlayer").clone() } else { format!("Local\\BlikPlayer-{desk}").into() }
+}
+
 /// Отдаёт файлы уже открытому окну Blik; false: такого нет, открываем своё.
 /// Запуск без файла всегда даёт новое окно.
 fn hand_over(files: &[PathBuf], asks: &[std::ffi::OsString]) -> bool {
@@ -127,7 +138,7 @@ fn hand_over(files: &[PathBuf], asks: &[std::ffi::OsString]) -> bool {
     loop {
         unsafe {
             // Мьютекс живёт до конца процесса, по нему и видно, что плеер запущен.
-            let Ok(m) = CreateMutexW(None, false, w!("Local\\BlikPlayer")) else { return false };
+            let Ok(m) = CreateMutexW(None, false, &mutex_name()) else { return false };
             if GetLastError() != ERROR_ALREADY_EXISTS {
                 return false;
             }
